@@ -78,3 +78,31 @@ jobs:
           name: vis-jail-windows-x64
           path: dist/vis-jail-windows-x64.zip
           if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    needs: [unix, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Publish the verified archives
+        working-directory: release-assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          archives=(
+            vis-jail-darwin-arm64.tar.gz
+            vis-jail-darwin-x64.tar.gz
+            vis-jail-linux-arm64.tar.gz
+            vis-jail-linux-x64.tar.gz
+            vis-jail-windows-x64.zip
+          )
+          sha256sum "${archives[@]}" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "${archives[@]}" SHA256SUMS
