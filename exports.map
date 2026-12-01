@@ -1,0 +1,14 @@
+{
+  global:
+    visjail_abi_version;
+    visjail_capabilities;
+    visjail_spawn;
+    visjail_read;
+    visjail_write;
+    visjail_close;
+    visjail_poll;
+    visjail_wait;
+    visjail_kill;
+    visjail_signal_scoped;
+  local: *;
+};
