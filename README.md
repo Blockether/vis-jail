@@ -28,6 +28,19 @@ uses `/MT` and does not require a separate Visual C++ Redistributable.
 Windows must support AppContainer and the Windows pseudoconsole API. The
 [window station][windows-desktop] must let the helper create a private desktop.
 
+## Verify the models
+
+Run `scripts/check-tla` from the repository root. Use Python 3.10 or later on
+macOS arm64 or Linux x64 or arm64 with glibc 2.35 or later. The first run
+requires network access to install the pinned checker. The C library does
+not use the checker at run time.
+
+[`expected.txt`](specs/tla/jail/expected.txt) lists the expected result for
+each configuration. `pass` requires an exhaustive check of the bounded model.
+`fail Property` requires a violation of the named property. Each mutant
+removes one check from a model and must fail its property. The models do not
+replace the native tests.
+
 ## Release archives
 
 [Release v0.1.0](https://github.com/Blockether/vis-jail/releases/tag/v0.1.0)

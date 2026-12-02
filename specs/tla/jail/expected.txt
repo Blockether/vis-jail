@@ -1,0 +1,18 @@
+LibrarySpawnPolicy.cfg pass
+mutants/LibrarySpawnPolicy_UnknownFlags.cfg fail KnownFlags
+mutants/LibrarySpawnPolicy_PortRange.cfg fail PortsInRange
+mutants/LibrarySpawnPolicy_LinuxUnconfinedBridge.cfg fail PlatformPorts
+mutants/LibrarySpawnPolicy_LinuxProfileText.cfg fail PlatformText
+mutants/LibrarySpawnPolicy_WindowsMissing.cfg fail NoMissingContextRead
+mutants/LibrarySpawnPolicy_WindowsUnsealed.cfg fail WindowsContextReady
+mutants/LibrarySpawnPolicy_WindowsPoisoned.cfg fail WindowsContextReady
+
+WindowsProcessRecord.cfg pass
+mutants/WindowsProcessRecord_ReapAgain.cfg fail FinishUsesOpenJob
+mutants/WindowsProcessRecord_SweepUnread.cfg fail KeepUnreadExit
+mutants/WindowsProcessRecord_SweepCleaning.cfg fail KeepCleaningRecord
+
+WindowsUiTransfer.cfg pass
+mutants/WindowsUiTransfer_WrongVersion.cfg fail HeaderBeforeDuplicate
+mutants/WindowsUiTransfer_InvalidDesktop.cfg fail ValidateBeforeAck
+mutants/WindowsUiTransfer_FailedHelperExit.cfg fail RequireCleanExit
