@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -520,6 +521,7 @@ extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
 #define VISJAIL_FILTER_GLOBAL_NAME 2
 #define VISJAIL_CHECK_NO_REPORT 0x40000000
 #define VISJAIL_SWEEP_PASSES 64
+#define VISJAIL_LIST_ATTEMPTS 4
 
 /* A process that a profile with this owner confined: it is sandboxed, its profile
    allows the owner's Mach name and denies a name that no profile allows. Another
@@ -542,6 +544,34 @@ contains_pid(const pid_t *pids, int count, pid_t pid)
   return 0;
 }
 
+/* A full buffer can mean that new processes appeared after the size query. */
+static int
+list_all_pids(pid_t **result)
+{
+  const int limit = INT_MAX / (int) sizeof(pid_t);
+  int room = proc_listallpids(NULL, 0);
+  if (room <= 0 || room > limit - 64)
+    return -EAGAIN;
+  room += 64;
+  for (int attempt = 0; attempt < VISJAIL_LIST_ATTEMPTS; attempt++)
+    {
+      pid_t *pids = calloc((size_t) room, sizeof(pid_t));
+      if (pids == NULL)
+        return -ENOMEM;
+      int n = proc_listallpids(pids, room * (int) sizeof(pid_t));
+      if (n > 0 && n < room)
+        {
+          *result = pids;
+          return n;
+        }
+      free(pids);
+      if (n <= 0 || room == limit)
+        break;
+      room = room > limit / 2 ? limit : room * 2;
+    }
+  return -EAGAIN;
+}
+
 int
 visjail_end_confined(const char *service)
 {
@@ -550,6 +580,7 @@ visjail_end_confined(const char *service)
   int count = 0;
   int capacity = 0;
   int changed = 1;
+  int error = 0;
   pid_t self = getpid();
 
   if (service == NULL || service[0] == '\0'
@@ -557,19 +588,16 @@ visjail_end_confined(const char *service)
     return -EINVAL;
   /* Stop first: a stopped process cannot fork, so a pass that finds no new
      process has them all. The kill comes after the last pass. */
-  for (int pass = 0; changed && pass < VISJAIL_SWEEP_PASSES; pass++)
+  for (int pass = 0; changed && !error && pass < VISJAIL_SWEEP_PASSES; pass++)
     {
-      int room = proc_listallpids(NULL, 0);
-      pid_t *pids;
-      int n;
+      pid_t *pids = NULL;
+      int n = list_all_pids(&pids);
+      if (n < 0)
+        {
+          error = n;
+          break;
+        }
       changed = 0;
-      if (room <= 0)
-        break;
-      room += 64;
-      pids = calloc((size_t) room, sizeof(pid_t));
-      if (pids == NULL)
-        break;
-      n = proc_listallpids(pids, room * (int) sizeof(pid_t));
       for (int i = 0; i < n; i++)
         {
           pid_t pid = pids[i];
@@ -590,7 +618,8 @@ visjail_end_confined(const char *service)
               if (larger == NULL)
                 {
                   kill(pid, SIGKILL);
-                  continue;
+                  error = -ENOMEM;
+                  break;
                 }
               stopped = larger;
               capacity = grown;
@@ -603,7 +632,7 @@ visjail_end_confined(const char *service)
   for (int i = 0; i < count; i++)
     kill(stopped[i], SIGKILL);
   free(stopped);
-  return count;
+  return error ? error : changed ? -EAGAIN : count;
 }
 
 static int

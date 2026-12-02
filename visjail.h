@@ -46,7 +46,8 @@ int visjail_kill(int pid, int signal_number);
 
 #if defined(__APPLE__)
 /* End every live process that a Seatbelt profile allowing the Mach name `service`
- * confined, also a detached one, and return the count, or -EINVAL. */
+ * confined, also a detached one, and return the count. Return a negative errno
+ * if the scan cannot complete; still send SIGKILL to processes already stopped. */
 int visjail_end_confined(const char *service);
 /* 1 when a live process whose profile allows the Mach name `mark` holds a TCP
  * connection from loopback peer_port to loopback server_port, else 0, or a negative

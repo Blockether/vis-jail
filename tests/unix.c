@@ -1,7 +1,12 @@
 #define _XOPEN_SOURCE 700
+#if defined(VISJAIL_TEST_SWEEP_FAULTS)
+#define _DARWIN_C_SOURCE
+#endif
 #include "visjail.h"
 
-#if defined(__linux__)
+#if defined(VISJAIL_TEST_SWEEP_FAULTS)
+#include <libproc.h>
+#elif defined(__linux__)
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #endif
@@ -22,6 +27,47 @@ static char self[PATH_MAX];
 static char profile[512];
 static const char *root;
 static int proxy_port, inbound_port;
+
+#if defined(VISJAIL_TEST_SWEEP_FAULTS)
+static enum { SCAN_NATIVE, SCAN_SIZE_FAIL, SCAN_LIST_FAIL, SCAN_ALLOC_FAIL,
+              SCAN_FULL_ONCE, SCAN_FULL } scan;
+static int passes, previous_size;
+
+void *
+visjail_test_calloc(size_t count, size_t size)
+{
+  return scan == SCAN_ALLOC_FAIL ? NULL : calloc(count, size);
+}
+
+int
+visjail_test_list_pids(void *buffer, int size)
+{
+  if (buffer == NULL)
+    {
+      passes++;
+      if (scan == SCAN_SIZE_FAIL && passes > 1)
+        return 0;
+    }
+  else
+    {
+      if (scan == SCAN_LIST_FAIL)
+        return -1;
+      if (previous_size != 0)
+        CHECK(size > previous_size);
+      if (scan == SCAN_FULL || scan == SCAN_FULL_ONCE)
+        {
+          previous_size = size;
+          memset(buffer, 0, (size_t) size);
+          if (scan == SCAN_FULL_ONCE)
+            scan = SCAN_NATIVE;
+          return size / (int) sizeof(pid_t);
+        }
+      previous_size = 0;
+    }
+  return proc_listallpids(buffer, size);
+}
+
+#endif
 
 static void
 add(char *blob, size_t cap, size_t *used, const char *arg)
@@ -261,6 +307,29 @@ main(int argc, char **argv)
   CHECK(visjail_end_confined(other) == 0);
   CHECK(visjail_end_confined(mark) == 1);
   finish(r, 128 + SIGKILL);
+
+#if defined(VISJAIL_TEST_SWEEP_FAULTS)
+  /* A later pass fails after the fixture process has already stopped. */
+  spawn(r, VISJAIL_CONFINED, "wait", NULL);
+  passes = 0;
+  scan = SCAN_SIZE_FAIL;
+  CHECK(visjail_end_confined(mark) == -EAGAIN);
+  finish(r, 128 + SIGKILL);
+
+  scan = SCAN_LIST_FAIL;
+  CHECK(visjail_end_confined(mark) == -EAGAIN);
+  scan = SCAN_ALLOC_FAIL;
+  CHECK(visjail_end_confined(mark) == -ENOMEM);
+  scan = SCAN_FULL;
+  CHECK(visjail_end_confined(mark) == -EAGAIN);
+
+  spawn(r, VISJAIL_CONFINED, "wait", NULL);
+  passes = previous_size = 0;
+  scan = SCAN_FULL_ONCE;
+  CHECK(visjail_end_confined(mark) == 1);
+  finish(r, 128 + SIGKILL);
+  puts("PASS macOS incomplete owner scan and retry");
+#endif
 #else
   bridge();
 #endif

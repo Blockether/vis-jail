@@ -22,6 +22,20 @@ $(BUILD)/$(LIB): visjail.c visjail.h capabilities.c network_bridge.c network_bri
 
 test: all
 	$(MAKE) test-artifact
+ifeq ($(UNAME),Darwin)
+	$(MAKE) test-sweep-faults
+
+.PHONY: test-sweep-faults
+test-sweep-faults:
+	mkdir -p "$(BUILD)"
+	$(CC) $(CFLAGS) -Wall -Wextra -Werror -Wno-deprecated-declarations \
+	  -Dproc_listallpids=visjail_test_list_pids -Dcalloc=visjail_test_calloc \
+	  -c visjail.c -o "$(BUILD)/visjail-sweep-faults.o"
+	$(CC) $(CFLAGS) -std=c11 -Wall -Wextra -Werror -I. -DVISJAIL_TEST_SWEEP_FAULTS \
+	  tests/unix.c capabilities.c "$(BUILD)/visjail-sweep-faults.o" \
+	  -lsandbox -lutil -o "$(BUILD)/test-sweep-faults"
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; "$(BUILD)/test-sweep-faults" "$$(cd "$$tmp" && pwd -P)"
+endif
 
 test-artifact: tests/unix.c
 	mkdir -p "$(BUILD)"

@@ -128,9 +128,11 @@ name. Deny lookup of the same name with `.control` added. The mark is visible
 before the child executes the requested program. Check that the recorded owner
 is dead before you call `visjail_end_confined` with the service name. The
 function scans for matching processes, including detached processes, and
-sends `SIGKILL` to those it can stop. It does not wait for process exit. Keep
-the owner record until cleanup completes. Keep the mark format stable across
-upgrades.
+sends `SIGKILL` to those it can stop. It does not wait for process exit. A
+nonnegative result is the process count. A negative errno means the scan did
+not complete or the input is invalid. The function still sends `SIGKILL` to
+processes it stopped before an error. Keep the owner record on error so a
+later sweep can retry. Keep the mark format stable across upgrades.
 
 ### Linux
 
