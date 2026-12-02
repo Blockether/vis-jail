@@ -68,8 +68,8 @@ def bootstrap(specs):
         if hashlib.sha256(data).hexdigest() != digest:
             sys.exit(f"check-tla: SHA-256 of {url} does not match {lock_path(specs)}")
         wheel.write_bytes(data)
-        subprocess.run([sys.executable, "-m", "venv", str(cache)], check=True)
-        subprocess.run([str(python), "-m", "pip", "install", "--quiet", "--no-deps", str(wheel)], check=True)
+        subprocess.run([sys.executable, "-I", "-m", "venv", str(cache)], check=True)
+        subprocess.run([str(python), "-I", "-m", "pip", "install", "--quiet", "--no-deps", str(wheel)], check=True)
         (cache / "installed").write_text(digest + "\n")
     # -I: the pinned venv only; PYTHONPATH and user site cannot replace the checker.
     os.execv(str(python), [str(python), "-I", str(Path(__file__).resolve()), *sys.argv[1:]])
