@@ -22,7 +22,7 @@ try {
         "$PSScriptRoot/windows_probe.c" /link advapi32.lib ws2_32.lib userenv.lib user32.lib ole32.lib onecoreuap.lib
     $driver = Join-Path $build 'test-windows.exe'
     & cl.exe /nologo /std:c11 /O2 /W4 /WX /MT /I "$PSScriptRoot" "/Fo$build/test-windows.obj" "/Fe$driver" `
-        "$PSScriptRoot/tests/windows.c" /link "$artifact/visjail.lib" advapi32.lib
+        "$PSScriptRoot/tests/windows.c" /link "$artifact/visjail.lib" advapi32.lib shell32.lib ole32.lib uuid.lib
     $driver = Copy-Item -LiteralPath $driver -Destination $temp -PassThru
     Copy-Item -LiteralPath (Join-Path $artifact 'visjail.dll'), (Join-Path $artifact 'visjail-ui.exe') -Destination $temp
     $fixture = Join-Path $temp 'host-only.txt'

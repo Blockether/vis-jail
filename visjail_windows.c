@@ -7,6 +7,8 @@
 #include <aclapi.h>
 #include <sddl.h>
 #include <bcrypt.h>
+#include <shlobj.h>
+#include <knownfolders.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1316,7 +1318,7 @@ int visjail_spawn(const char *argv_blob, int argv_len, const char *env_blob, int
     Stream *input = NULL, *output = NULL, *errstream = NULL;
     wchar_t **args = NULL, **env = NULL, *line = NULL, *block = NULL, *directory = NULL;
     wchar_t *app = NULL, *work = NULL, *tmp = NULL;
-    wchar_t system_directory[MAX_PATH + 1], system_root[MAX_PATH + 1];
+    wchar_t system_directory[MAX_PATH + 1], system_root[MAX_PATH + 1], *program_files = NULL;
     Pin *launch_pins = NULL;
     int argc = 0, envc = 0, context_id = 0, status = 0, pty = !!(flags & VISJAIL_PTY);
     char *end;
@@ -1383,12 +1385,15 @@ int visjail_spawn(const char *argv_blob, int argv_len, const char *env_blob, int
         free(block); block = environment_block(env, envc);
         if (!block) goto fail;
     }
+    operation = "Read Windows Program Files directory";
+    hr = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DONT_VERIFY, NULL, &program_files);
+    if (FAILED(hr)) { program_files = NULL; SetLastError((DWORD)hr); goto fail; }
     operation = "Pin Windows launch paths";
     {
         UINT system_length = GetSystemDirectoryW(system_directory, MAX_PATH + 1);
         HANDLE directory_handle;
         if (!system_length || system_length > MAX_PATH ||
-            (!inside(args[0], app) && !inside(args[0], system_directory)) ||
+            (!inside(args[0], app) && !inside(args[0], system_directory) && !inside(args[0], program_files)) ||
             (_wcsicmp(directory, work) && _wcsicmp(directory, tmp) && _wcsicmp(directory, app) &&
              !inside(directory, work) && !inside(directory, tmp) && !inside(directory, app) &&
              !granted_directory(c, directory))) {
@@ -1398,9 +1403,10 @@ int visjail_spawn(const char *argv_blob, int argv_len, const char *env_blob, int
         directory_handle = regular(directory, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, 1);
         if (directory_handle == INVALID_HANDLE_VALUE || !pin_handle(&launch_pins, directory_handle)) goto fail;
         /* Windows servicing hardlinks System32 files into WinSxS. The OS-derived
-         * system baseline permits those links; staged application files do not. */
+         * system baseline permits those links; staged and Program Files files do not.
+         * Program Files is the administrator-installed program tree of the OS. */
         directory_handle = regular(args[0], FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-            inside(args[0], app) ? 0 : -1);
+            inside(args[0], system_directory) ? -1 : 0);
         if (directory_handle == INVALID_HANDLE_VALUE || !pin_handle(&launch_pins, directory_handle)) goto fail;
     }
     /* Reclaim completed records/closer thread handles before another launch. */
@@ -1519,5 +1525,5 @@ fail_unlocked:
     status = failure(error, error_cap, "Validate Windows process arguments");
 cleanup:
     free_blob(args, argc); free_blob(env, envc); free(line); free(block); free(directory);
-    free(app); free(work); free(tmp); return status;
+    free(app); free(work); free(tmp); CoTaskMemFree(program_files); return status;
 }

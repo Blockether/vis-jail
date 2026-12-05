@@ -32,7 +32,7 @@ try {
     & cl.exe /nologo /std:c11 /LD /MT /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS `
         "/Fo$stage/" "/Fe$library" (Join-Path $PSScriptRoot 'visjail_windows.c') `
         (Join-Path $PSScriptRoot 'capabilities.c') `
-        /link "/IMPLIB:$out/visjail.lib" @exports advapi32.lib userenv.lib user32.lib bcrypt.lib onecoreuap.lib
+        /link "/IMPLIB:$out/visjail.lib" @exports advapi32.lib userenv.lib user32.lib bcrypt.lib shell32.lib ole32.lib uuid.lib onecoreuap.lib
     if (-not (Test-Path -LiteralPath $library -PathType Leaf)) { throw 'MSVC produced no visjail.dll' }
     Write-Output $library
 }

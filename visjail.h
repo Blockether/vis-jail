@@ -23,7 +23,8 @@ const char *visjail_capabilities(void);
  * own network-namespace flag whenever this bridge owns the namespace. Result
  * receives pid, stdin-write, stdout-read and stderr-read on Unix.
  * Windows requires CONFINED, profile "windows:<context-id>", no network ports,
- * an absolute staged or OS System32 executable, and an absolute cwd in work,
+ * an absolute staged, OS System32 or Program Files executable (Program Files
+ * files must have one link), and an absolute cwd in work,
  * tmp, app or a granted directory.
  * Result[0] is opaque (use
  * visjail_windows_pid for the descriptive OS PID); descriptors are opaque IDs,

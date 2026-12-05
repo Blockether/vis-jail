@@ -6,6 +6,8 @@
 #include <string.h>
 #include <wchar.h>
 #include <aclapi.h>
+#include <shlobj.h>
+#include <knownfolders.h>
 #include <sddl.h>
 #include "visjail.h"
 
@@ -37,6 +39,19 @@ static void capture(int stream, char out[CAP]) {
         used += count;
     } while (count != 0);
     out[used] = '\0';
+}
+
+static int spawn_in(int r[4], const char *const *args, const char *cwd) {
+    char blob[CAP * 4];
+    size_t used = 0;
+    for (; *args; args++) {
+        size_t length = strlen(*args) + 1;
+        CHECK(used + length <= sizeof(blob));
+        memcpy(blob + used, *args, length);
+        used += length;
+    }
+    return visjail_spawn(blob, (int)used, "PATH=C:\\Windows\\System32", 25, cwd, profile, VISJAIL_CONFINED,
+        0, 0, 0, 0, r, error, sizeof(error));
 }
 
 static void spawn(int r[4], const char *const *args) {
@@ -195,6 +210,32 @@ int wmain(int argc, wchar_t **argv) {
     probe(token);
     probe(denial);
     probe(metadata);
+    {
+        /* An administrator-installed program runs from Program Files without a copy. */
+        PWSTR files = NULL;
+        wchar_t pwsh[CAP];
+        char pwsh8[CAP], out[CAP], err[CAP];
+        int r[4];
+        CHECK(SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, NULL, &files)));
+        CHECK(swprintf_s(pwsh, CAP, L"%ls\\PowerShell\\7\\pwsh.exe", files) > 0);
+        CoTaskMemFree(files);
+        utf8(pwsh, pwsh8);
+        const char *program[] = {pwsh8, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+            "$f = Join-Path ([Environment]::CurrentDirectory) existing.txt; Add-Content -LiteralPath $f pwsh; "
+            "if ((Get-Content -LiteralPath $f) -contains 'pwsh') { 'PASS' }", NULL};
+        CHECK(spawn_in(r, program, nested8) == 0);
+        CHECK(visjail_close(r[1]) == 0);
+        capture(r[2], out);
+        capture(r[3], err);
+        if (*err) fputs(err, stderr);
+        CHECK(strstr(out, "PASS") != NULL);
+        wait_exit(r[0], 0);
+        CHECK(visjail_close(r[2]) == 0 && visjail_close(r[3]) == 0);
+        /* An unstaged program outside System32 and Program Files stays refused. */
+        const char *unstaged[] = {source, "token", NULL};
+        CHECK(spawn_in(r, unstaged, work) < 0);
+        error[0] = '\0';
+    }
     {
         char private_work[CAP];
         const char *write_grant[] = {guest, "grant-write", existing8, created8, NULL};

@@ -3,7 +3,7 @@
 ## Scope
 
 The Windows `PolicyProfile` needs a private desktop before the library
-publishes a context for `ManagedLaunch` (`visjail_windows.c:531-546`).
+publishes a context for `ManagedLaunch` (`visjail_windows.c:533-548`).
 The model checks the success path and refusal of the handle transfer. It
 checks when the DLL can duplicate handles, send an acknowledgement, and
 accept the transfer.
@@ -12,12 +12,12 @@ accept the transfer.
 
 | Model step | C code |
 | --- | --- |
-| Find and pin `visjail-ui.exe` beside the loaded DLL. | `visjail_windows.c:370-383` |
-| Write the request and start the helper with the mapping, ready event, and acknowledgement event. | `visjail_windows.c:384-416`, `windows_ui_protocol.h:7-16` |
+| Find and pin `visjail-ui.exe` beside the loaded DLL. | `visjail_windows.c:372-385` |
+| Write the request and start the helper with the mapping, ready event, and acknowledgement event. | `visjail_windows.c:386-418`, `windows_ui_protocol.h:7-16` |
 | Copy and check the request. Report handles or an error. Signal ready and wait for acknowledgement. | `windows_ui.c:30-56` |
-| Read the ready reply. Check its fields and duplicate the handles. | `visjail_windows.c:415-435` |
-| Check the station and desktop. Signal acknowledgement only after the checks. | `visjail_windows.c:436-442` |
-| Close the helper handles. Check helper exit and finish cleanup. | `windows_ui.c:55-66`, `visjail_windows.c:443-460` |
+| Read the ready reply. Check its fields and duplicate the handles. | `visjail_windows.c:417-437` |
+| Check the station and desktop. Signal acknowledgement only after the checks. | `visjail_windows.c:438-444` |
+| Close the helper handles. Check helper exit and finish cleanup. | `windows_ui.c:55-66`, `visjail_windows.c:445-462` |
 
 ## Bounds and assumptions
 
@@ -47,6 +47,6 @@ the state bounds.
 
 | Mutant suffix | Removed check | Expected violation |
 | --- | --- | --- |
-| `WrongVersion` | `reply.version != VISJAIL_UI_VERSION`, `visjail_windows.c:425` | `HeaderBeforeDuplicate` |
-| `InvalidDesktop` | `!ui_desktop_valid(...)`, `visjail_windows.c:438` | `ValidateBeforeAck` |
-| `FailedHelperExit` | `if (code)`, `visjail_windows.c:446` | `RequireCleanExit` |
+| `WrongVersion` | `reply.version != VISJAIL_UI_VERSION`, `visjail_windows.c:427` | `HeaderBeforeDuplicate` |
+| `InvalidDesktop` | `!ui_desktop_valid(...)`, `visjail_windows.c:440` | `ValidateBeforeAck` |
+| `FailedHelperExit` | `if (code)`, `visjail_windows.c:448` | `RequireCleanExit` |

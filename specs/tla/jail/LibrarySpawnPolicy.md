@@ -14,10 +14,10 @@ does not check policy compilation or what the kernel enforces.
 | Check Unix flags and port range. | `visjail.c:290-297` |
 | Refuse ports on macOS and refuse Seatbelt text on an unconfined launch. | `visjail.c:298-302` |
 | Refuse Seatbelt text on Linux and require confinement for bridge ports. | `visjail.c:303-307` |
-| Require Windows confinement, zero ports, and a valid context ID string. | `visjail_windows.c:1339-1348` |
-| Check that the Windows context exists, has a seal, and is not poisoned. | `visjail_windows.c:1354-1356` |
-| Set a seal or mark a context as poisoned. | `visjail_windows.c:685-699`, `visjail_windows.c:1162-1169` |
-| Create the process after the checks. | `visjail.c:335-339`, `visjail_windows.c:1468-1483` |
+| Require Windows confinement, zero ports, and a valid context ID string. | `visjail_windows.c:1341-1350` |
+| Check that the Windows context exists, has a seal, and is not poisoned. | `visjail_windows.c:1356-1358` |
+| Set a seal or mark a context as poisoned. | `visjail_windows.c:687-701`, `visjail_windows.c:1164-1171` |
+| Create the process after the checks. | `visjail.c:335-339`, `visjail_windows.c:1474-1489` |
 
 ## Bounds and assumptions
 
@@ -50,6 +50,6 @@ state bounds.
 | `PortRange` | Unix port range, `visjail.c:296-297` | `PortsInRange` |
 | `LinuxUnconfinedBridge` | Linux bridge confinement, `visjail.c:306-307` | `PlatformPorts` |
 | `LinuxProfileText` | Linux Seatbelt text refusal, `visjail.c:304-305` | `PlatformText` |
-| `WindowsMissing` | `!c`, `visjail_windows.c:1356` | `NoMissingContextRead` |
-| `WindowsUnsealed` | `!c->sealed`, `visjail_windows.c:1356` | `WindowsContextReady` |
-| `WindowsPoisoned` | `c->poisoned`, `visjail_windows.c:1356` | `WindowsContextReady` |
+| `WindowsMissing` | `!c`, `visjail_windows.c:1358` | `NoMissingContextRead` |
+| `WindowsUnsealed` | `!c->sealed`, `visjail_windows.c:1358` | `WindowsContextReady` |
+| `WindowsPoisoned` | `c->poisoned`, `visjail_windows.c:1358` | `WindowsContextReady` |
