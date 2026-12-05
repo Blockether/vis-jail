@@ -28,15 +28,26 @@ static SRWLOCK lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE streams_closed = CONDITION_VARIABLE_INIT;
 static int next_id = 1;
 typedef struct Pin { HANDLE handle; struct Pin *next; } Pin;
+/* A host directory that the guest uses in place. The handle denies deletion and
+ * rename; label keeps the prior mandatory label for a write grant. */
+typedef struct Grant {
+    HANDLE handle;
+    wchar_t *path;
+    int write;
+    PSECURITY_DESCRIPTOR label;
+    PACL label_acl;
+    struct Grant *next;
+} Grant;
 typedef struct Context {
     int id, sealed, poisoned, live_streams;
     wchar_t *path;
     wchar_t profile[80];
-    PSID sid, registry_read;
+    PSID sid, registry_read, instrumentation;
     HANDLE job;
     HWINSTA station;
     HDESK desktop;
     Pin *pins;
+    Grant *grants;
     HANDLE ui_process, ui_job;
     Pin *ui_pins;
     struct Context *next;
@@ -294,11 +305,11 @@ static int delete_profile(const wchar_t *name, char *error, int error_cap) {
 }
 
 /* LPAC Win32 child initialization reads the system SideBySide registry key. */
-static PSID registry_read_capability(void) {
+static PSID capability_sid(const wchar_t *name) {
     PSID *groups = NULL, *capabilities = NULL;
     PSID result = NULL;
     DWORD group_count = 0, count = 0, error = ERROR_SUCCESS;
-    if (!DeriveCapabilitySidsFromName(L"registryRead", &groups, &group_count, &capabilities, &count))
+    if (!DeriveCapabilitySidsFromName(name, &groups, &group_count, &capabilities, &count))
         error = GetLastError();
     else if (count != 1 || !capabilities || !capabilities[0] || !IsValidSid(capabilities[0]))
         error = ERROR_INVALID_SID;
@@ -469,7 +480,7 @@ static int dispose_failed_context(Context *c, char *error, int error_cap) {
     unpin(c->pins);
     if (c->job) CloseHandle(c->job);
     if (c->sid) FreeSid(c->sid);
-    LocalFree(c->registry_read); free(c->path); free(c);
+    LocalFree(c->registry_read); LocalFree(c->instrumentation); free(c->path); free(c);
     return 1;
 }
 
@@ -497,8 +508,10 @@ int visjail_windows_create(const char *directory, char *error, int error_cap) {
         FILE_SHARE_READ, 1);
     if (handle == INVALID_HANDLE_VALUE) goto fail;
     if (!empty_directory(c->path)) { SetLastError(ERROR_DIR_NOT_EMPTY); goto fail; }
-    c->registry_read = registry_read_capability();
+    c->registry_read = capability_sid(L"registryRead");
     if (!c->registry_read) { operation = "Derive registryRead capability"; goto fail; }
+    c->instrumentation = capability_sid(L"lpacInstrumentation");
+    if (!c->instrumentation) { operation = "Derive lpacInstrumentation capability"; goto fail; }
     if (BCryptGenRandom(NULL, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
         SetLastError(ERROR_GEN_FAILURE); goto fail;
     }
@@ -684,6 +697,145 @@ fail:
     result = failure(error, error_cap, "Seal private application");
 done:
     free(app); ReleaseSRWLockExclusive(&lock); return result;
+}
+
+static int inside(const wchar_t *path, const wchar_t *directory) {
+    size_t length = wcslen(directory);
+    return wcslen(path) > length && !_wcsnicmp(path, directory, length) && path[length] == L'\\';
+}
+
+static int overlaps(const wchar_t *a, const wchar_t *b) {
+    return !_wcsicmp(a, b) || inside(a, b) || inside(b, a);
+}
+
+/* Add or remove the package ACE. A rewrite keeps the DACL protection state, and
+ * SetSecurityInfo carries the inheritable ACE to existing children. */
+static int grant_access(HANDLE handle, PSID package, int write, int add) {
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    PACL dacl = NULL, updated = NULL;
+    EXPLICIT_ACCESS_W entry;
+    DWORD revision, result, information = DACL_SECURITY_INFORMATION;
+    result = GetSecurityInfo(handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+        NULL, NULL, &dacl, NULL, &descriptor);
+    if (result != ERROR_SUCCESS) { SetLastError(result); return 0; }
+    if (!GetSecurityDescriptorControl(descriptor, &control, &revision)) {
+        result = GetLastError(); LocalFree(descriptor); SetLastError(result); return 0;
+    }
+    ZeroMemory(&entry, sizeof(entry));
+    entry.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE |
+        (write ? FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD : 0);
+    entry.grfAccessMode = add ? GRANT_ACCESS : REVOKE_ACCESS;
+    entry.grfInheritance = add ? SUB_CONTAINERS_AND_OBJECTS_INHERIT : NO_INHERITANCE;
+    entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    entry.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
+    entry.Trustee.ptstrName = (LPWSTR)package;
+    result = SetEntriesInAclW(1, &entry, dacl, &updated);
+    if (result == ERROR_SUCCESS) {
+        information |= (control & SE_DACL_PROTECTED) ? PROTECTED_DACL_SECURITY_INFORMATION
+                                                     : UNPROTECTED_DACL_SECURITY_INFORMATION;
+        result = SetSecurityInfo(handle, SE_FILE_OBJECT, information, NULL, NULL, updated, NULL);
+    }
+    LocalFree(updated); LocalFree(descriptor); SetLastError(result);
+    return result == ERROR_SUCCESS;
+}
+
+/* Put back the saved label. No saved label ACE means an empty label SACL. */
+static int restore_label(Grant *g) {
+    ACL empty;
+    PACL sacl = g->label_acl;
+    DWORD result;
+    if (!sacl || !sacl->AceCount) {
+        if (!InitializeAcl(&empty, sizeof(empty), ACL_REVISION)) return 0;
+        sacl = &empty;
+    }
+    result = SetSecurityInfo(g->handle, SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION,
+        NULL, NULL, NULL, sacl);
+    SetLastError(result);
+    return result == ERROR_SUCCESS;
+}
+
+static int granted_directory(Context *c, const wchar_t *path) {
+    Grant *g;
+    for (g = c->grants; g; g = g->next) if (!_wcsicmp(path, g->path) || inside(path, g->path)) return 1;
+    return 0;
+}
+
+static void grant_free(Grant *g) {
+    if (g->handle && g->handle != INVALID_HANDLE_VALUE) CloseHandle(g->handle);
+    LocalFree(g->label); free(g->path); free(g);
+}
+
+/* Remove each grant. A failed grant stays in the list for the next destroy call. */
+static int revoke_grants(Context *c) {
+    while (c->grants) {
+        Grant *g = c->grants;
+        if (g->write && !restore_label(g)) return 0;
+        if (!grant_access(g->handle, c->sid, g->write, 0)) return 0;
+        c->grants = g->next; grant_free(g);
+    }
+    return 1;
+}
+
+int visjail_windows_grant(int id, const char *directory, int write, char *error, int error_cap) {
+    Context *c;
+    Grant *g = NULL, *other;
+    Pin *pins = NULL;
+    wchar_t windows[MAX_PATH + 1];
+    UINT windows_length;
+    /* Share modes bind only handles with data access: list access makes the
+     * missing FILE_SHARE_DELETE refuse a rename or delete of the directory. */
+    DWORD access = READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY, result;
+    const char *operation = "Grant Windows host directory";
+    int status = 0, dacl_set = 0;
+    AcquireSRWLockExclusive(&lock);
+    c = context_get(id);
+    if (!c || c->sealed || c->poisoned || (write != 0 && write != 1)) {
+        SetLastError(c && (write == 0 || write == 1) ? ERROR_INVALID_STATE : ERROR_INVALID_PARAMETER);
+        goto fail;
+    }
+    if (!(g = calloc(1, sizeof(*g)))) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); goto fail; }
+    g->write = write;
+    g->path = wide(directory);
+    if (!local_path(g->path)) { SetLastError(ERROR_INVALID_NAME); goto fail; }
+    windows_length = GetSystemWindowsDirectoryW(windows, MAX_PATH + 1);
+    if (!windows_length) goto fail;
+    if (windows_length > MAX_PATH) { SetLastError(ERROR_INSUFFICIENT_BUFFER); goto fail; }
+    if (overlaps(g->path, c->path) || overlaps(g->path, windows)) { SetLastError(ERROR_ACCESS_DENIED); goto fail; }
+    for (other = c->grants; other; other = other->next)
+        if (overlaps(g->path, other->path)) { SetLastError(ERROR_ALREADY_EXISTS); goto fail; }
+    if (!ancestors(g->path, &pins)) goto fail;
+    if (write) access |= WRITE_OWNER;
+    g->handle = regular(g->path, access, FILE_SHARE_READ | FILE_SHARE_WRITE, 1);
+    if (g->handle == INVALID_HANDLE_VALUE) goto fail;
+    if (write) {
+        operation = "Read Windows host directory label";
+        result = GetSecurityInfo(g->handle, SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION,
+            NULL, NULL, NULL, &g->label_acl, &g->label);
+        if (result != ERROR_SUCCESS) { SetLastError(result); goto fail; }
+    }
+    operation = "Grant Windows host directory";
+    if (!grant_access(g->handle, c->sid, write, 1)) goto fail;
+    dacl_set = 1;
+    operation = "Label Windows host directory";
+    if (write && !low_integrity(g->handle)) goto fail;
+    g->next = c->grants; c->grants = g; g = NULL;
+    goto done;
+fail:
+    status = failure(error, error_cap, operation);
+    if (dacl_set) {
+        result = GetLastError();
+        if (!grant_access(g->handle, c->sid, write, 0)) {
+            /* Keep the ACE owned: destroy retries the revoke. */
+            g->next = c->grants; c->grants = g; g = NULL;
+        }
+        SetLastError(result);
+    }
+done:
+    if (g) grant_free(g);
+    unpin(pins);
+    ReleaseSRWLockExclusive(&lock);
+    return status;
 }
 
 static Process *process_get(int id) {
@@ -1059,6 +1211,7 @@ int visjail_windows_destroy(int id) {
         p->output = NULL; p->output_event = NULL; p->closer = NULL; p->context = 0;
     }
     if (!close_desktop(c)) { result = -(int)GetLastError(); goto retry; }
+    if (!revoke_grants(c)) { result = -(int)GetLastError(); goto retry; }
     ReleaseSRWLockExclusive(&lock);
     unpin(c->pins); c->pins = NULL;
     if (c->job) { CloseHandle(c->job); c->job = NULL; }
@@ -1067,7 +1220,7 @@ int visjail_windows_destroy(int id) {
         AcquireSRWLockExclusive(&lock);
         goto retry;
     }
-    FreeSid(c->sid); LocalFree(c->registry_read); free(c->path); free(c);
+    FreeSid(c->sid); LocalFree(c->registry_read); LocalFree(c->instrumentation); free(c->path); free(c);
     return 0;
 retry:
     /* A failed close keeps cleanup ownership but never permits another launch. */
@@ -1155,11 +1308,6 @@ static wchar_t *environment_block(wchar_t **items, int count) {
     return block;
 }
 
-static int inside(const wchar_t *path, const wchar_t *directory) {
-    size_t length = wcslen(directory);
-    return wcslen(path) > length && !_wcsnicmp(path, directory, length) && path[length] == L'\\';
-}
-
 int visjail_spawn(const char *argv_blob, int argv_len, const char *env_blob, int env_len,
     const char *cwd, const char *profile, int flags, int rows, int cols,
     int proxy_port, int inbound_port, int result[VISJAIL_RESULT_COUNT], char *error, int error_cap) {
@@ -1183,7 +1331,7 @@ int visjail_spawn(const char *argv_blob, int argv_len, const char *env_blob, int
     STARTUPINFOEXW startup;
     PROCESS_INFORMATION info;
     SECURITY_CAPABILITIES capabilities;
-    SID_AND_ATTRIBUTES registry_read;
+    SID_AND_ATTRIBUTES granted[2];
     DWORD policy = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
     HPCON console = NULL;
     HRESULT hr;
@@ -1242,7 +1390,8 @@ int visjail_spawn(const char *argv_blob, int argv_len, const char *env_blob, int
         if (!system_length || system_length > MAX_PATH ||
             (!inside(args[0], app) && !inside(args[0], system_directory)) ||
             (_wcsicmp(directory, work) && _wcsicmp(directory, tmp) && _wcsicmp(directory, app) &&
-             !inside(directory, work) && !inside(directory, tmp) && !inside(directory, app))) {
+             !inside(directory, work) && !inside(directory, tmp) && !inside(directory, app) &&
+             !granted_directory(c, directory))) {
             SetLastError(ERROR_ACCESS_DENIED); goto fail;
         }
         if (!ancestors(directory, &launch_pins) || !ancestors(args[0], &launch_pins)) goto fail;
@@ -1286,9 +1435,10 @@ int visjail_spawn(const char *argv_blob, int argv_len, const char *env_blob, int
     if (!InitializeProcThreadAttributeList(startup.lpAttributeList, attribute_count, 0, &attribute_size)) {
         free(startup.lpAttributeList); startup.lpAttributeList = NULL; goto fail;
     }
-    registry_read.Sid = c->registry_read; registry_read.Attributes = SE_GROUP_ENABLED;
+    granted[0].Sid = c->registry_read; granted[0].Attributes = SE_GROUP_ENABLED;
+    granted[1].Sid = c->instrumentation; granted[1].Attributes = SE_GROUP_ENABLED;
     ZeroMemory(&capabilities, sizeof(capabilities)); capabilities.AppContainerSid = c->sid;
-    capabilities.Capabilities = &registry_read; capabilities.CapabilityCount = 1;
+    capabilities.Capabilities = granted; capabilities.CapabilityCount = 2;
     if (!UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
             &capabilities, sizeof(capabilities), NULL, NULL) ||
         !UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,

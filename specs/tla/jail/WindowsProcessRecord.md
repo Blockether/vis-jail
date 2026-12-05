@@ -4,7 +4,7 @@
 
 The host supplies an opaque process ID from `ManagedLaunch`. It does not
 supply a PID or a process handle. The library allocates IDs without reuse
-and publishes the record at launch (`visjail_windows.c:74-77,1314-1339`).
+and publishes the record at launch (`visjail_windows.c:85-88,1314-1339`).
 The model checks wait results and record ownership during concurrent waits,
 context destruction, and reclamation during another launch.
 
@@ -12,13 +12,13 @@ context destruction, and reclamation during another launch.
 
 | Model step | C code |
 | --- | --- |
-| Look up the record. | `visjail_windows.c:689-693` |
-| Complete a process exit or terminate the job. | `visjail_windows.c:897-915` |
-| Return the cached code or duplicate the process handle under the lock. | `visjail_windows.c:961-975` |
-| Return 0 for a poll timeout or read the exit code. Close the duplicate. | `visjail_windows.c:976-983` |
-| Recheck the record. If necessary, finish the job, save the exit code, and close the original handles. | `visjail_windows.c:984-1002` |
-| Destroy the context. Retain the exit record and hold it across the lock gap. | `visjail_windows.c:1005-1018,1029-1060` |
-| Reclaim the record during another launch. | `visjail_windows.c:1257-1263` |
+| Look up the record. | `visjail_windows.c:841-845` |
+| Complete a process exit or terminate the job. | `visjail_windows.c:1049-1067` |
+| Return the cached code or duplicate the process handle under the lock. | `visjail_windows.c:1113-1127` |
+| Return 0 for a poll timeout or read the exit code. Close the duplicate. | `visjail_windows.c:1128-1135` |
+| Recheck the record. If necessary, finish the job, save the exit code, and close the original handles. | `visjail_windows.c:1136-1154` |
+| Destroy the context. Retain the exit record and hold it across the lock gap. | `visjail_windows.c:1157-1170,1029-1060` |
+| Reclaim the record during another launch. | `visjail_windows.c:1406-1412` |
 
 ## Bounds and assumptions
 
@@ -35,7 +35,7 @@ The job drain finishes before the destructor updates this record. The model
 omits stream references, ConPTY, and retry after an OS error. It includes the
 destructor's lock gap even when there is no console to drain. The C code
 releases the lock before `drain_console`, which returns at once without a
-console output handle (`visjail_windows.c:925-929,1047-1054`).
+console output handle (`visjail_windows.c:1077-1081,1047-1054`).
 
 ## Results
 
@@ -48,6 +48,6 @@ checks that a sweep does not remove a record during the destructor lock gap.
 
 | Mutant suffix | Removed check | Expected violation |
 | --- | --- | --- |
-| `ReapAgain` | `!p->reaped` in wait, `visjail_windows.c:985` | `FinishUsesOpenJob` |
-| `SweepUnread` | `old->waited`, `visjail_windows.c:1260` | `KeepUnreadExit` |
-| `SweepCleaning` | `!old->cleaning`, `visjail_windows.c:1260` | `KeepCleaningRecord` |
+| `ReapAgain` | `!p->reaped` in wait, `visjail_windows.c:1137` | `FinishUsesOpenJob` |
+| `SweepUnread` | `old->waited`, `visjail_windows.c:1409` | `KeepUnreadExit` |
+| `SweepCleaning` | `!old->cleaning`, `visjail_windows.c:1409` | `KeepCleaningRecord` |

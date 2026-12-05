@@ -19,7 +19,7 @@ $stage = Join-Path ([System.IO.Path]::GetTempPath()) ('windows-jail-' + [guid]::
 $null = New-Item -ItemType Directory -Path $stage
 $exports = @(
     'abi_version', 'capabilities', 'spawn', 'read', 'write', 'close', 'poll', 'wait', 'kill',
-    'windows_create', 'windows_stage', 'windows_seal', 'windows_destroy', 'windows_pid'
+    'windows_create', 'windows_stage', 'windows_seal', 'windows_grant', 'windows_destroy', 'windows_pid'
 ) | ForEach-Object { "/EXPORT:visjail_$_" }
 try {
     $helper = Join-Path $out 'visjail-ui.exe'

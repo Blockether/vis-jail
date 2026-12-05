@@ -83,10 +83,12 @@ meets every requirement of the host policy.
 | --- | --- | --- |
 | `darwin` | `live-path` | `seatbelt_profile`, `owner_mark`, `unconfined` |
 | `linux` | `live-path` | `bubblewrap_argv`, `proxy_port`, `inbound_port`, `unconfined`. The library lists `signal_scope` when the kernel reports Landlock ABI 6 or later. |
-| `windows` | `copy-in` | `staged_app`, `private_work`, `private_tmp`, `network_off` |
+| `windows` | `copy-in` | `staged_app`, `private_work`, `private_tmp`, `host_grant`, `network_off` |
 
 Refuse a request if the provider cannot enforce a required field. Windows
-`copy-in` stages files. It cannot satisfy a live host-path policy. On Linux,
+`copy-in` stages files. With `host_grant`, it can also give the child one or
+more whole host directories in place. It cannot satisfy a general live
+host-path policy (per-path rules, denied subpaths). On Linux,
 refuse a request that requires [`signal_scope`][unix-source] when that
 field is absent.
 
@@ -159,6 +161,26 @@ under the Windows System32 directory. Use an absolute working directory at
 or below the context's `work` directory. The
 [v0.1.0 implementation][windows-source] also accepts absolute paths at or
 below `tmp` and `app`. The public header specifies `work`.
+
+To let the child use a host directory in place, call
+`visjail_windows_grant` before `visjail_windows_seal`. Use `write` `0` for
+read and execute access, or `1` to also write and delete. The function adds an
+inheritable access entry for the context's package to the directory tree.
+A write grant also sets an inheritable low mandatory label, because the child
+runs at low integrity. Windows applies the change to all existing children,
+so a large tree takes more time. The function refuses a drive root, the
+Windows directory, a directory that overlaps the context directory or another
+grant, and reparse points. While the grant exists, nobody can rename or delete
+the directory. The working directory of a launch can be at or below a granted
+directory. `visjail_windows_destroy` removes the access entry and restores the
+prior label. If the host process ends before destroy, the entry and the label
+stay on the tree. No process holds that package after the host ends. The
+label remains until the host removes it. A hard link in a granted tree shares
+its security data with all other names of the same file.
+
+The child token holds two capabilities: `registryRead`, for the system
+side-by-side registry key, and `lpacInstrumentation`, for event tracing
+registration that .NET programs such as PowerShell need at startup.
 
 Process and stream IDs are not Windows handles. When `visjail_wait` returns 1
 for the main process, no descendants remain in its job. When the host no

@@ -23,7 +23,8 @@ const char *visjail_capabilities(void);
  * own network-namespace flag whenever this bridge owns the namespace. Result
  * receives pid, stdin-write, stdout-read and stderr-read on Unix.
  * Windows requires CONFINED, profile "windows:<context-id>", no network ports,
- * an absolute staged or OS System32 executable, and an absolute cwd in work.
+ * an absolute staged or OS System32 executable, and an absolute cwd in work,
+ * tmp, app or a granted directory.
  * Result[0] is opaque (use
  * visjail_windows_pid for the descriptive OS PID); descriptors are opaque IDs,
  * never HANDLE casts. A PTY shares one duplex descriptor in all stream slots.
@@ -69,11 +70,20 @@ int visjail_signal_scoped(void);
  * destroy terminates and waits for every context descendant before releasing it.
  * create returns a positive context ID; other lifecycle calls return zero on
  * success, negative Windows error on failure. pid returns unsigned DWORD bits,
- * or zero for an unknown opaque ID. IDs are process-local and never recycled. */
+ * or zero for an unknown opaque ID. IDs are process-local and never recycled.
+ * grant, before seal only, lets the guest use an existing local host directory
+ * in place: read and execute, and with write=1 also write and delete. It adds an
+ * inheritable ACE for the package SID to the directory tree; write also sets an
+ * inheritable low mandatory label. It refuses a drive root, the Windows directory,
+ * a path that overlaps the jail directory or another grant, and reparse points.
+ * The directory cannot be deleted or renamed while granted. destroy removes the
+ * ACE and puts back the prior label; a failed destroy keeps the grant for retry. */
 int visjail_windows_create(const char *directory, char *error, int error_cap);
 int visjail_windows_stage(int id, const char *source,
     const char *relative_destination, char *error, int error_cap);
 int visjail_windows_seal(int id, char *error, int error_cap);
+int visjail_windows_grant(int id, const char *directory, int write,
+    char *error, int error_cap);
 int visjail_windows_destroy(int id);
 int visjail_windows_pid(int process_id);
 #endif

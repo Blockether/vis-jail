@@ -47,6 +47,13 @@ static void denied(const wchar_t *path, DWORD access, const char *name) {
     if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
 }
 
+static void write_file(const wchar_t *path, DWORD disposition, const char *name) {
+    DWORD written = 0;
+    HANDLE file = CreateFileW(path, FILE_APPEND_DATA, 0, NULL, disposition, FILE_ATTRIBUTE_NORMAL, NULL);
+    check(file != INVALID_HANDLE_VALUE && WriteFile(file, "guest\n", 6, &written, NULL) && written == 6, name);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+}
+
 static void staged_denied(const wchar_t *path, DWORD access, const char *name) {
     HANDLE file = CreateFileW(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -186,27 +193,33 @@ static void token_check(void) {
         check(rid == SECURITY_MANDATORY_LOW_RID, "low mandatory integrity");
     } else check(0, "query mandatory integrity");
     {
-        PSID *groups = NULL, *capabilities = NULL;
-        DWORD group_count = 0, capability_count = 0;
-        BOOL derived = DeriveCapabilitySidsFromName(L"registryRead", &groups, &group_count,
-                                                   &capabilities, &capability_count);
-        BOOL expected = derived && capability_count == 1 && capabilities && capabilities[0]
-                        && IsValidSid(capabilities[0]);
-        check(expected, "derive exact registryRead capability");
+        /* registryRead: SxS initialization. lpacInstrumentation: ETW registration of .NET hosts. */
+        const wchar_t *names[2] = {L"registryRead", L"lpacInstrumentation"};
+        PSID *groups[2] = {NULL, NULL}, *capabilities[2] = {NULL, NULL};
+        DWORD group_count[2] = {0, 0}, capability_count[2] = {0, 0};
+        BOOL expected = TRUE;
+        for (int n = 0; n < 2; n++)
+            expected = DeriveCapabilitySidsFromName(names[n], &groups[n], &group_count[n],
+                           &capabilities[n], &capability_count[n]) && expected && capability_count[n] == 1
+                       && capabilities[n] && capabilities[n][0] && IsValidSid(capabilities[n][0]);
+        check(expected, "derive exact registryRead and lpacInstrumentation capabilities");
         if (expected) {
             BOOL queried = GetTokenInformation(token, TokenCapabilities, data, sizeof(data), &size);
             TOKEN_GROUPS *actual = (TOKEN_GROUPS *)data;
-            BOOL exact = queried && actual->GroupCount == 1
-                         && actual->Groups[0].Attributes == SE_GROUP_ENABLED
-                         && EqualSid(actual->Groups[0].Sid, capabilities[0]);
+            BOOL exact = queried && actual->GroupCount == 2;
+            for (DWORD g = 0; exact && g < 2; g++)
+                exact = actual->Groups[g].Attributes == SE_GROUP_ENABLED
+                        && EqualSid(actual->Groups[g].Sid, capabilities[g][0]);
             if (queried && !exact) printf("CAPABILITY_COUNT=%lu ATTRIBUTES=%08lx\n", actual->GroupCount,
                                          actual->GroupCount ? actual->Groups[0].Attributes : 0UL);
-            check(exact, "only enabled registryRead capability, no network or ambient capabilities");
+            check(exact, "only enabled registryRead and lpacInstrumentation, no network or ambient capabilities");
         }
-        if (groups) for (DWORD i = 0; i < group_count; i++) LocalFree(groups[i]);
-        if (capabilities) for (DWORD i = 0; i < capability_count; i++) LocalFree(capabilities[i]);
-        LocalFree(groups);
-        LocalFree(capabilities);
+        for (int n = 0; n < 2; n++) {
+            if (groups[n]) for (DWORD i = 0; i < group_count[n]; i++) LocalFree(groups[n][i]);
+            if (capabilities[n]) for (DWORD i = 0; i < capability_count[n]; i++) LocalFree(capabilities[n][i]);
+            LocalFree(groups[n]);
+            LocalFree(capabilities[n]);
+        }
     }
     if (GetTokenInformation(token, TokenAppContainerSid, data, sizeof(data), &size)) {
         LPWSTR sid = NULL;
@@ -2062,6 +2075,20 @@ int wmain(int argc, wchar_t **argv) {
     else if (wcscmp(argv[1], L"denied-file") == 0 && argc == 3) {
         denied(argv[2], GENERIC_READ, "sibling profile read denied");
         denied(argv[2], GENERIC_WRITE, "sibling profile write denied");
+    }
+    else if (wcscmp(argv[1], L"grant-write") == 0 && argc == 4) {
+        write_file(argv[2], OPEN_EXISTING, "granted existing file write");
+        write_file(argv[3], CREATE_NEW, "granted new file write");
+        check(DeleteFileW(argv[3]), "granted new file delete");
+    }
+    else if (wcscmp(argv[1], L"grant-read") == 0 && argc == 4) {
+        HANDLE file = CreateFileW(argv[2], GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        check(file != INVALID_HANDLE_VALUE, "granted file read");
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        denied(argv[2], GENERIC_WRITE, "read grant file write denied");
+        file = CreateFileW(argv[3], GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+        check(file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, "read grant file create denied");
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
     }
     else if (wcscmp(argv[1], L"network") == 0) network_check(argc, argv);
     else if (wcscmp(argv[1], L"descendant") == 0) {

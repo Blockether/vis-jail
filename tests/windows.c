@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <aclapi.h>
+#include <sddl.h>
 #include "visjail.h"
 
 #define CAP 4096
@@ -93,6 +95,31 @@ static void tree(const char *guest) {
     CHECK(visjail_close(r[2]) == 0 && visjail_close(r[3]) == 0);
 }
 
+static void make_file(const wchar_t *path) {
+    DWORD written = 0;
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(file != INVALID_HANDLE_VALUE && WriteFile(file, "host\n", 5, &written, NULL) && written == 5);
+    CHECK(CloseHandle(file));
+}
+
+/* After destroy no package ACE and no mandatory label remain on a former grant. */
+static void released(const wchar_t *path) {
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    PACL dacl = NULL, sacl = NULL;
+    CHECK(GetNamedSecurityInfoW(path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
+        NULL, NULL, &dacl, &sacl, &descriptor) == ERROR_SUCCESS);
+    CHECK(!sacl || sacl->AceCount == 0);
+    for (DWORD i = 0; dacl && i < dacl->AceCount; i++) {
+        ACCESS_ALLOWED_ACE *ace;
+        PSID sid;
+        CHECK(GetAce(dacl, i, (void **)&ace));
+        sid = (PSID)&ace->SidStart;
+        CHECK(!(GetSidIdentifierAuthority(sid)->Value[5] == 15 && *GetSidSubAuthorityCount(sid) > 2 &&
+                *GetSidSubAuthority(sid, 0) == 2));
+    }
+    LocalFree(descriptor);
+}
+
 int wmain(int argc, wchar_t **argv) {
     wchar_t path[CAP];
     char directory[CAP], source[CAP], input[CAP], guest[CAP], app[CAP], staged[CAP];
@@ -118,7 +145,43 @@ int wmain(int argc, wchar_t **argv) {
     CHECK(sprintf_s(profile, sizeof(profile), "windows:%d", context) > 0);
     CHECK(visjail_windows_stage(context, source, "guest.exe", error, sizeof(error)) == 0);
     CHECK(visjail_windows_stage(context, input, "data/input.txt", error, sizeof(error)) == 0);
+    /* Host directories next to the jail directory: one writable tree, one readable tree. */
+    wchar_t root[CAP], granted[CAP], nested[CAP], existing[CAP], created[CAP], readable[CAP], read_file[CAP],
+        read_new[CAP], moved[CAP];
+    char granted8[CAP], nested8[CAP], existing8[CAP], created8[CAP], readable8[CAP], read_file8[CAP], read_new8[CAP];
+    wchar_t *slash = NULL;
+    CHECK(wcscpy_s(root, CAP, argv[1]) == 0 && (slash = wcsrchr(root, L'\\')) != NULL);
+    *slash = 0;
+    CHECK(swprintf_s(granted, CAP, L"%ls\\grant-write", root) > 0 &&
+          swprintf_s(nested, CAP, L"%ls\\nested", granted) > 0 &&
+          swprintf_s(existing, CAP, L"%ls\\existing.txt", nested) > 0 &&
+          swprintf_s(created, CAP, L"%ls\\created.txt", nested) > 0 &&
+          swprintf_s(readable, CAP, L"%ls\\grant-read", root) > 0 &&
+          swprintf_s(read_file, CAP, L"%ls\\file.txt", readable) > 0 &&
+          swprintf_s(read_new, CAP, L"%ls\\new.txt", readable) > 0 &&
+          swprintf_s(moved, CAP, L"%ls\\grant-moved", root) > 0);
+    CHECK(CreateDirectoryW(granted, NULL) && CreateDirectoryW(nested, NULL) && CreateDirectoryW(readable, NULL));
+    make_file(existing); make_file(read_file);
+    utf8(granted, granted8); utf8(nested, nested8); utf8(existing, existing8); utf8(created, created8);
+    utf8(readable, readable8); utf8(read_file, read_file8); utf8(read_new, read_new8);
+    CHECK(visjail_windows_grant(context, directory, 1, error, sizeof(error)) < 0);
+    CHECK(visjail_windows_grant(context, work, 1, error, sizeof(error)) < 0);
+    CHECK(visjail_windows_grant(context, "C:\\", 0, error, sizeof(error)) < 0);
+    CHECK(visjail_windows_grant(context, granted8, 2, error, sizeof(error)) < 0);
+    CHECK(visjail_windows_grant(context, granted8, 1, error, sizeof(error)) == 0);
+    CHECK(visjail_windows_grant(context, nested8, 0, error, sizeof(error)) < 0);
+    CHECK(visjail_windows_grant(context, readable8, 0, error, sizeof(error)) == 0);
+    {
+        BOOL renamed = MoveFileW(granted, moved);
+        DWORD code = GetLastError();
+        if (renamed || code != ERROR_SHARING_VIOLATION) fprintf(stderr, "RENAME=%d CODE=%lu\n", renamed, code);
+        CHECK(!renamed && code == ERROR_SHARING_VIOLATION);
+    }
     CHECK(visjail_windows_seal(context, error, sizeof(error)) == 0);
+    utf8(moved, read_new8);
+    CHECK(visjail_windows_grant(context, read_new8, 0, error, sizeof(error)) < 0);
+    utf8(read_new, read_new8);
+    error[0] = '\0';
     CHECK(visjail_spawn(guest, (int)strlen(guest) + 1, "", 1, NULL, profile,
         VISJAIL_CONFINED, 0, 0, 1, 0, refused, error, sizeof(error)) < 0);
     error[0] = '\0';
@@ -132,10 +195,21 @@ int wmain(int argc, wchar_t **argv) {
     probe(token);
     probe(denial);
     probe(metadata);
+    {
+        char private_work[CAP];
+        const char *write_grant[] = {guest, "grant-write", existing8, created8, NULL};
+        const char *read_grant[] = {guest, "grant-read", read_file8, read_new8, NULL};
+        CHECK(strcpy_s(private_work, CAP, work) == 0 && strcpy_s(work, CAP, nested8) == 0);
+        probe(write_grant);
+        CHECK(strcpy_s(work, CAP, private_work) == 0);
+        probe(read_grant);
+    }
     tree(guest);
     CHECK(visjail_windows_destroy(context) == 0);
     context = 0;
+    released(granted); released(existing); released(readable); released(read_file);
+    CHECK(MoveFileW(granted, moved));
     puts(caps);
-    puts("PASS Windows copy-in, denial, sealed metadata and process-tree cleanup");
+    puts("PASS Windows copy-in, host grants, denial, sealed metadata and process-tree cleanup");
     return 0;
 }

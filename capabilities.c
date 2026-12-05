@@ -11,7 +11,7 @@ visjail_capabilities(void)
 {
 #if defined(_WIN32)
   return "{\"platform\":\"windows\",\"profile\":\"copy-in\","
-         "\"policy_fields\":[\"staged_app\",\"private_work\",\"private_tmp\",\"network_off\"]}";
+         "\"policy_fields\":[\"staged_app\",\"private_work\",\"private_tmp\",\"host_grant\",\"network_off\"]}";
 #elif defined(__APPLE__)
   return "{\"platform\":\"darwin\",\"profile\":\"live-path\","
          "\"policy_fields\":[\"seatbelt_profile\",\"owner_mark\",\"unconfined\"]}";
