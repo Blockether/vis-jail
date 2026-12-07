@@ -187,6 +187,24 @@ close_from_three(int keep)
   if (keep < 0 && syscall(__NR_close_range, 3U, ~0U, 0U) == 0)
     return;
 #endif
+#if defined(__APPLE__)
+  /* Close only the open descriptors. A host can raise RLIMIT_NOFILE to about
+     one million; a close() of each possible number then takes about 100 ms.
+     The list is a system call into a stack buffer, so the forked child does
+     not allocate. A full buffer can be incomplete: then close each number. */
+  {
+    struct proc_fdinfo fds[4096];
+    int size = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds, (int) sizeof fds);
+    if (size > 0 && (size_t) size < sizeof fds)
+      {
+        int count = size / (int) PROC_PIDLISTFD_SIZE;
+        for (int i = 0; i < count; i++)
+          if (fds[i].proc_fd >= 3 && fds[i].proc_fd != keep)
+            close(fds[i].proc_fd);
+        return;
+      }
+  }
+#endif
   {
     long max_fd = sysconf(_SC_OPEN_MAX);
     int fd;

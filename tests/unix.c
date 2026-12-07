@@ -17,8 +17,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
@@ -224,6 +226,42 @@ bridge(void)
 }
 #endif
 
+static double
+now_ms(void)
+{
+  struct timespec t;
+  CHECK(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
+  return (double) t.tv_sec * 1000.0 + (double) t.tv_nsec / 1e6;
+}
+
+/* A host can raise the descriptor limit to about one million. The child must
+   still close an inherited descriptor, and the start must stay fast. */
+static void
+descriptors(int flags)
+{
+  struct rlimit limit, raised;
+  char number[16];
+  int r[4], fd = open("/dev/null", O_RDONLY);
+  CHECK(fd >= 3 && getrlimit(RLIMIT_NOFILE, &limit) == 0);
+  raised = limit;
+  raised.rlim_cur = limit.rlim_max < 1048576 ? limit.rlim_max : 1048576;
+  CHECK(setrlimit(RLIMIT_NOFILE, &raised) == 0);
+  CHECK(snprintf(number, sizeof number, "%d", fd) < (int) sizeof number);
+  double start = now_ms();
+  for (int i = 0; i < 5; i++)
+    {
+      spawn(r, flags, "fd", number);
+      finish(r, 0);
+    }
+  double each = (now_ms() - start) / 5;
+  CHECK(close(fd) == 0 && setrlimit(RLIMIT_NOFILE, &limit) == 0);
+  printf("PASS %s spawn closes inherited descriptors: %.1f ms each, limit %llu\n",
+         flags ? "confined" : "unconfined", each, (unsigned long long) raised.rlim_cur);
+#if defined(__APPLE__)
+  CHECK(each < 50);
+#endif
+}
+
 int
 main(int argc, char **argv)
 {
@@ -245,6 +283,8 @@ main(int argc, char **argv)
       for (;;)
         pause();
     }
+  if (argc == 3 && !strcmp(argv[1], "fd"))
+    return fcntl(atoi(argv[2]), F_GETFD) < 0 && errno == EBADF ? 0 : 12;
   if (argc > 1 && !strcmp(argv[1], "wait"))
     {
       alarm(15);
@@ -291,6 +331,8 @@ main(int argc, char **argv)
   CHECK((strstr(caps, "\"signal_scope\"") != NULL) == visjail_signal_scoped());
 #endif
   refuses_unsupported();
+  descriptors(0);
+  descriptors(VISJAIL_CONFINED);
   spawn(r, 0, "read", fixture);
   finish(r, 0);
   tree(0);
