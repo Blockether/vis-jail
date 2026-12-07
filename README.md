@@ -10,7 +10,7 @@ its policy and checks the provider profile before each launch.
 | --- | --- | --- |
 | macOS arm64 or x64 | Xcode command line tools and Bash | `make test` |
 | Linux arm64 or x64 | C toolchain, Linux headers, Bash, Make, Meson, Ninja, pkg-config, curl, binutils, Python 3, GNU Coreutils, GNU tar, grep, gzip, and XZ Utils | `make test` |
-| Windows x64 | MSVC x64 developer prompt, Windows SDK, PowerShell 7.3 or later | `pwsh -NoProfile -File test.ps1` |
+| Windows x64 or arm64 | MSVC developer prompt of the host architecture, Windows SDK, PowerShell 7.3 or later | `pwsh -NoProfile -File test.ps1` |
 
 To build without tests, run `make` on Unix or `pwsh -NoProfile -File build.ps1`
 on Windows. The [Unix build][makefile] and the
@@ -51,6 +51,7 @@ contains these files:
 - `vis-jail-linux-arm64.tar.gz`
 - `vis-jail-linux-x64.tar.gz`
 - `vis-jail-windows-x64.zip`
+- `vis-jail-windows-arm64.zip`
 - `SHA256SUMS`
 
 The [workflow][workflow] tests each extracted archive

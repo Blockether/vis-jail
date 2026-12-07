@@ -1,5 +1,5 @@
 #requires -Version 7.3
-# Build the Windows x64 private-workspace process jail with the Windows SDK.
+# Build the Windows x64 or arm64 private-workspace process jail with the Windows SDK.
 [CmdletBinding()]
 param(
     [string] $OutputDirectory = (Join-Path $PSScriptRoot "build")
@@ -9,8 +9,16 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 
-if (-not $IsWindows -or [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
-    throw 'This build requires Windows x64 and the Visual Studio x64 Native Tools environment.'
+# Build for the host architecture with the matching native tools, so that the tests run the build.
+$arch = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture) {
+    'X64' { 'x64' }
+    'Arm64' { 'arm64' }
+    default { $null }
+}
+$target = "$env:VSCMD_ARG_TGT_ARCH" -replace '^amd64$', 'x64'
+$tools = "$env:VSCMD_ARG_HOST_ARCH" -replace '^amd64$', 'x64'
+if (-not $IsWindows -or -not $arch -or $target -ne $arch -or $tools -ne $arch) {
+    throw 'This build requires Windows x64 or arm64 and the Visual Studio native tools environment of that architecture.'
 }
 $null = Get-Command cl.exe -ErrorAction Stop
 $null = New-Item -ItemType Directory -Path $OutputDirectory -Force

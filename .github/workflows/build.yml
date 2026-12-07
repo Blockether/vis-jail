@@ -52,9 +52,23 @@ jobs:
           if-no-files-found: error
 
   windows:
-    name: windows-x64
-    runs-on: windows-2022
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-2022
+            arch: amd64
+            tools: Microsoft.VisualStudio.Component.VC.Tools.x86.x64
+          - platform: windows-arm64
+            runner: windows-11-arm
+            arch: arm64
+            tools: Microsoft.VisualStudio.Component.VC.Tools.ARM64
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
+    env:
+      PLATFORM: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
       - name: Build, archive and test
@@ -63,20 +77,20 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $vs = & $vswhere -latest -products '*' -requires '${{ matrix.tools }}' -property installationPath
+          & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch ${{ matrix.arch }} -HostArch ${{ matrix.arch }} -SkipAutomaticLocation
           ./build.ps1
           $deps = & dumpbin.exe /nologo /dependents build/visjail.dll
           if ($deps -match 'VCRUNTIME|MSVCP|ucrtbase|api-ms-win-crt') { throw 'Unexpected dynamic CRT' }
           $null = New-Item -ItemType Directory dist
           $files = @('LICENSE', 'README.md', 'visjail.h', 'build/visjail.dll', 'build/visjail.lib', 'build/visjail-ui.exe')
-          Compress-Archive -Path $files -DestinationPath dist/vis-jail-windows-x64.zip
-          Expand-Archive -LiteralPath dist/vis-jail-windows-x64.zip -DestinationPath build/extracted
+          Compress-Archive -Path $files -DestinationPath "dist/vis-jail-$env:PLATFORM.zip"
+          Expand-Archive -LiteralPath "dist/vis-jail-$env:PLATFORM.zip" -DestinationPath build/extracted
           ./test.ps1 -SkipBuild -ArtifactDirectory build/extracted
       - uses: actions/upload-artifact@v4
         with:
-          name: vis-jail-windows-x64
-          path: dist/vis-jail-windows-x64.zip
+          name: vis-jail-${{ matrix.platform }}
+          path: dist/vis-jail-${{ matrix.platform }}.zip
           if-no-files-found: error
 
   release:
@@ -103,6 +117,7 @@ jobs:
             vis-jail-linux-arm64.tar.gz
             vis-jail-linux-x64.tar.gz
             vis-jail-windows-x64.zip
+            vis-jail-windows-arm64.zip
           )
           sha256sum "${archives[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "${archives[@]}" SHA256SUMS

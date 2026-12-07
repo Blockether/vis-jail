@@ -644,7 +644,7 @@ static LONG __stdcall observe_csr_call(PVOID message, PVOID capture, ULONG api_n
         USHORT lengths[2] = {0};
         step->api_number = api_number;
         step->length = length;
-        /* The x64 CSR prefix follows a 40-byte PORT_MESSAGE and capture pointer.
+        /* On 64-bit Windows (x64 and arm64) the CSR prefix follows a 40-byte PORT_MESSAGE and capture pointer.
          * Validate the returned lengths and API before interpreting its status. */
         if (message) memcpy(lengths, message, sizeof(lengths));
         step->message_data = lengths[0];
@@ -660,7 +660,7 @@ static LONG __stdcall observe_csr_call(PVOID message, PVOID capture, ULONG api_n
     return status;
 }
 
-/* Search only the loaded OS module's bounded x64 import-address table. */
+/* Search only the loaded OS module's bounded 64-bit import-address table. */
 static ULONGLONG *native_import(SIZE_T module_index, const char *name) {
     BYTE *module = (BYTE *)GetModuleHandleW(native_modules[module_index].name);
     FARPROC address = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), name);
