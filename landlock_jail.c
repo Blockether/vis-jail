@@ -97,7 +97,7 @@ invalid:
 }
 
 static int
-restrict_paths(const char *entries, int abi)
+restrict_paths(const char *entries, int abi, int shell)
 {
   struct ruleset rule = {(1ULL << 15) - 1, 0, 0};
   if (abi >= 5) rule.fs |= FS_IOCTL_DEV;
@@ -109,13 +109,16 @@ restrict_paths(const char *entries, int abi)
   int result = -1;
   /* The already-forked guest can inspect only its own map (Graal needs it
      at startup). Unlike policy paths, this fixed proc link cannot be swapped. */
-  struct path_rule maps = {FS_READ_FILE, open("/proc/self/maps", O_PATH | O_CLOEXEC)};
-  if (maps.fd < 0) goto close_ruleset;
-  int added = (int) syscall(SYS_landlock_add_rule, fd, 1, &maps, 0);
-  int rule_error = errno;
-  close(maps.fd);
-  errno = rule_error;
-  if (added < 0) goto close_ruleset;
+  if (!shell)
+    {
+      struct path_rule maps = {FS_READ_FILE, open("/proc/self/maps", O_PATH | O_CLOEXEC)};
+      if (maps.fd < 0) goto close_ruleset;
+      int added = (int) syscall(SYS_landlock_add_rule, fd, 1, &maps, 0);
+      int rule_error = errno;
+      close(maps.fd);
+      errno = rule_error;
+      if (added < 0) goto close_ruleset;
+    }
   while (*entries)
     {
       const char *end = strchr(entries, '\n');
@@ -147,10 +150,11 @@ close_ruleset:
 #define RET(value) BPF_STMT(BPF_RET | BPF_K, (value))
 #define REJECT(error) RET(SECCOMP_RET_ERRNO | (error))
 #define DENY(call) EQ((call), 0, 1), REJECT(EPERM)
+#define STRICT(call) DENY(shell ? (unsigned) -1 : (call))
 #define SELF(call) EQ((call), 0, 4), LOAD(args[0]), EQ(0, 1, 0), REJECT(EPERM), RET(SECCOMP_RET_ALLOW)
 
 static int
-restrict_syscalls(int network, int scope_signals)
+restrict_syscalls(int network, int scope_signals, int shell)
 {
   /* Check the architecture before decoding syscalls. x86 x32 shares the audit tag. */
   struct sock_filter rules[] = {
@@ -169,15 +173,16 @@ restrict_syscalls(int network, int scope_signals)
     DENY(SYS_reboot), DENY(SYS_swapon), DENY(SYS_swapoff),
     DENY(SYS_quotactl), DENY(SYS_acct),
     /* Landlock does not mediate inode owners, modes, times or extended attributes. */
-    DENY(SYS_fchmod), DENY(SYS_fchmodat), DENY(SYS_fchown), DENY(SYS_fchownat),
-    DENY(SYS_utimensat), DENY(SYS_setxattr), DENY(SYS_lsetxattr), DENY(SYS_fsetxattr),
+    STRICT(SYS_fchmod), STRICT(SYS_fchmodat), STRICT(SYS_utimensat),
+    DENY(SYS_fchown), DENY(SYS_fchownat),
+    DENY(SYS_setxattr), DENY(SYS_lsetxattr), DENY(SYS_fsetxattr),
     DENY(SYS_removexattr), DENY(SYS_lremovexattr), DENY(SYS_fremovexattr),
 #if defined(__x86_64__)
-    DENY(SYS_chmod), DENY(SYS_chown), DENY(SYS_lchown),
-    DENY(SYS_utime), DENY(SYS_utimes), DENY(SYS_futimesat),
+    STRICT(SYS_chmod), STRICT(SYS_utime), STRICT(SYS_utimes), STRICT(SYS_futimesat),
+    DENY(SYS_chown), DENY(SYS_lchown),
 #endif
     /* These numbers are common to the supported native ABIs. */
-    DENY(452), /* fchmodat2 */
+    STRICT(452), /* fchmodat2 */
     DENY(463), DENY(466), /* setxattrat, removexattrat */
 #ifdef SYS_open_tree
     DENY(SYS_open_tree), DENY(SYS_move_mount), DENY(SYS_fsopen),
@@ -229,6 +234,8 @@ restrict_syscalls(int network, int scope_signals)
     EQ(network ? AF_INET : (unsigned) -1, 2, 0),
     EQ(network ? AF_INET6 : (unsigned) -1, 1, 0), REJECT(EPERM), RET(SECCOMP_RET_ALLOW),
     DENY(network ? (unsigned) -1 : SYS_connect),
+    /* Seccomp cannot inspect the address family of bind or the socket behind its fd.
+       A private Unix socket pair can also bind, so do not open bind in either profile. */
     DENY(SYS_bind),
     /* A fresh private stream pair has no route to a host listener. Python needs it. */
     EQ(SYS_socketpair, 0, 11), LOAD(args[0]), EQ(AF_UNIX, 1, 0),
@@ -256,9 +263,13 @@ int
 visjail_landlock_enter(const char *profile, int abi)
 {
   const char *entries;
+  if (strncmp(profile, "landlock:", 9)) { errno = EINVAL; return -1; }
+  profile += 9;
+  int shell = !strncmp(profile, "shell-", 6);
+  if (shell) profile += 6;
   int network;
-  if (!strncmp(profile, "landlock:off\n", 13)) { entries = profile + 13; network = 0; }
-  else if (!strncmp(profile, "landlock:open\n", 14)) { entries = profile + 14; network = 1; }
+  if (!strncmp(profile, "off\n", 4)) { entries = profile + 4; network = 0; }
+  else if (!strncmp(profile, "open\n", 5)) { entries = profile + 5; network = 1; }
   else { errno = EINVAL; return -1; }
   if (limit(RLIMIT_CORE, 0) < 0 || limit(RLIMIT_NOFILE, 4096) < 0 ||
       limit(RLIMIT_NPROC, 1024) < 0) return -1;
@@ -266,6 +277,6 @@ visjail_landlock_enter(const char *profile, int abi)
   const struct __user_cap_data_struct empty[2] = {{0}};
   if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 || syscall(SYS_capset, &caps, empty) < 0)
     return -1;
-  if (restrict_paths(entries, abi) < 0) return -1;
-  return restrict_syscalls(network, abi >= 6);
+  if (restrict_paths(entries, abi, shell) < 0) return -1;
+  return restrict_syscalls(network, abi >= 6, shell);
 }

@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/xattr.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -19,21 +21,37 @@
   __LINE__, #x, strerror(errno)); exit(1); } } while (0)
 
 static void
-child(int orphan, int online)
+child(int orphan, int online, int shell)
 {
   int fd = open("allowed", O_WRONLY | O_CREAT | O_EXCL, 0600);
   CHECK(fd >= 0);
   CHECK(ioctl(fd, FIOCLEX) == 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
   CHECK(ioctl(fd, FIONCLEX) == 0 && !(fcntl(fd, F_GETFD) & FD_CLOEXEC));
+  if (shell)
+    {
+      CHECK(chmod("allowed", 0700) == 0);
+      CHECK(fchmod(fd, 0600) == 0);
+      CHECK(fchmodat(AT_FDCWD, "allowed", 0700, 0) == 0);
+      CHECK(utimensat(AT_FDCWD, "allowed", NULL, 0) == 0);
+    }
+  else
+    {
+      CHECK(fchmod(fd, 0700) < 0 && errno == EPERM);
+      CHECK(utimensat(AT_FDCWD, "allowed", NULL, 0) < 0 && errno == EPERM);
+    }
+  CHECK(fchown(fd, getuid(), getgid()) < 0 && errno == EPERM);
+  CHECK(fsetxattr(fd, "user.test", "x", 1, 0) < 0 && errno == EPERM);
+  CHECK(mount(NULL, ".", NULL, MS_PRIVATE, NULL) < 0 && errno == EPERM);
   close(fd);
   fd = open("/proc/self/maps", O_RDONLY);
-  CHECK(fd >= 0 && close(fd) == 0);
+  if (shell) CHECK(fd < 0 && errno == EACCES);
+  else CHECK(fd >= 0 && close(fd) == 0);
   char parent_maps[64];
   snprintf(parent_maps, sizeof parent_maps, "/proc/%ld/maps", (long) getppid());
   CHECK(open(parent_maps, O_RDONLY) < 0 && errno == EACCES);
   CHECK(open("../outside", O_WRONLY | O_TRUNC) < 0 && errno == EACCES);
   CHECK(open("../outside", O_RDONLY) < 0 && errno == EACCES);
-  CHECK(chmod("../outside", 0777) < 0 && errno == EPERM);
+  if (!shell) CHECK(chmod("../outside", 0777) < 0 && errno == EPERM);
   CHECK(kill(getppid(), SIGCONT) < 0 && errno == EPERM);
   CHECK(socket(AF_UNIX, SOCK_STREAM, 0) < 0 && errno == EPERM);
   if (online)
@@ -57,13 +75,15 @@ child(int orphan, int online)
   CHECK(connect(fds[0], (struct sockaddr *) &peer, sizeof peer) < 0 &&
         errno == (online ? EISCONN : EPERM));
   CHECK(bind(fds[0], (struct sockaddr *) &peer, sizeof peer) < 0 && errno == EPERM);
+  const struct sockaddr_un abstract = {.sun_family = AF_UNIX, .sun_path = "\0vis-test"};
+  CHECK(bind(fds[0], (const struct sockaddr *) &abstract, sizeof abstract) < 0 && errno == EPERM);
   char echo;
   CHECK(write(fds[0], "P", 1) == 1 && read(fds[1], &echo, 1) == 1 && echo == 'P');
   CHECK(fcntl(fds[0], F_SETOWN, getppid()) < 0 && errno == EPERM);
   close(fds[0]);
   close(fds[1]);
   CHECK(syscall(SYS_ptrace, 0, 0, 0, 0) < 0 && errno == EPERM);
-  if (online) return;
+  if (online || shell) return;
   pid_t consumer = fork();
   CHECK(consumer >= 0);
   if (!consumer)
@@ -81,7 +101,9 @@ main(int argc, char **argv)
 {
   if (argc <= 2)
     {
-      child(argc == 2, argc == 2 && !strcmp(argv[1], "online"));
+      int shell = argc == 2 && !strncmp(argv[1], "shell", 5);
+      child(argc == 2, argc == 2 && (!strcmp(argv[1], "online") ||
+                                    !strcmp(argv[1], "shell-open")), shell);
       return 0;
     }
   CHECK(argc == 3);
@@ -151,6 +173,30 @@ main(int argc, char **argv)
       return 1;
     }
   CHECK(visjail_close(r[2]) == 0 && visjail_close(r[3]) == 0);
+  const char *shell_modes[] = {"shell-off", "shell-open"};
+  for (size_t i = 0; i < sizeof shell_modes / sizeof *shell_modes; i++)
+    {
+      CHECK(unlink(allowed) == 0);
+      const char *mode = shell_modes[i];
+      CHECK(snprintf(profile, sizeof profile, "landlock:%s\nrx:/usr/lib\nrx:%s\n"
+                     "rx:%s\nrx:%s\nrw:%s\n", mode, lib, self, artifact, argv[1]) < (int) sizeof profile);
+      size_t arg_size = strlen(mode) + 1;
+      CHECK(used + arg_size <= sizeof blob);
+      memcpy(blob + used, mode, arg_size);
+      int result = visjail_spawn(blob, (int) (used + arg_size), "", 1, argv[1], profile,
+                                VISJAIL_CONFINED, 0, 0, 0, 0, r, error, sizeof error);
+      if (result < 0) fprintf(stderr, "%s\n", error);
+      CHECK(result == 0);
+      CHECK(visjail_close(r[1]) == 0);
+      CHECK(visjail_wait(r[0], 0, &status) == 1);
+      if (status != 0)
+        {
+          int n = visjail_read(r[3], error, sizeof error - 1);
+          if (n > 0) fprintf(stderr, "%s", error);
+          return 1;
+        }
+      CHECK(visjail_close(r[2]) == 0 && visjail_close(r[3]) == 0);
+    }
   CHECK(close(listener) == 0 && unlink(peer.sun_path) == 0);
   puts("PASS Landlock path, syscall, network and process-group isolation");
   return 0;

@@ -156,9 +156,11 @@ For the Linux mode without user or mount namespaces, use a `landlock:off` or
 read, write, and execute by path. It cannot subtract an allowed subtree or
 make a path invisible. There is no private PID view, mount tree, or `/tmp`.
 The caller must supply a private scratch path. Stat and other metadata queries
-can see paths that the process cannot open. Inode metadata writes such as
-`chmod` and extended attribute changes are blocked even on writable paths.
-A launched process can read its own `/proc/self/maps`, not other processes' maps.
+can see paths that the process cannot open. The strict profiles block inode metadata writes and let a process read its own
+`/proc/self/maps`, not other processes' maps. The shell profiles
+`landlock:shell-off` and `landlock:shell-open` do not grant any `/proc` reads.
+They allow mode and timestamp changes on files the user owns, even outside the
+writable paths. Owner and extended attribute changes remain blocked.
 
 This mode blocks creating pathname and abstract sockets. It permits private
 stream socket pairs. Open mode permits outbound IPv4 and IPv6

@@ -21,7 +21,9 @@ const char *visjail_capabilities(void);
  * argv is bubblewrap's complete argv (argv[0], policy flags, --, command), or
  * a normal absolute executable and arguments with a Landlock profile. That
  * profile starts with "landlock:off\n" (network off) or "landlock:open\n"
- * (IP outbound only). Each remaining line is `r`, `rx`, `rw`, or `rwx`, a colon,
+ * (IP outbound only). A `landlock:shell-off` or `landlock:shell-open` line
+ * lets shells change inode modes and times but grants no access to /proc.
+ * Each remaining line is `r`, `rx`, `rw`, or `rwx`, a colon,
  * and an existing canonical absolute path without a newline. No ports are supported.
  * Landlock needs ABI 3 or later and closes every inherited FD except the three
  * standard streams. The child cannot leave its process group.
