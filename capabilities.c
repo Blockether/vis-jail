@@ -1,4 +1,7 @@
 #include "visjail.h"
+#if defined(__linux__)
+#include "landlock_jail.h"
+#endif
 
 int
 visjail_abi_version(void)
@@ -21,6 +24,14 @@ visjail_capabilities(void)
   const char *scoped = "{\"platform\":\"linux\",\"profile\":\"live-path\","
                        "\"policy_fields\":[\"bubblewrap_argv\",\"proxy_port\",\"inbound_port\","
                        "\"unconfined\",\"signal_scope\"]}";
+  const char *rootless = "{\"platform\":\"linux\",\"profile\":\"live-path\","
+                         "\"policy_fields\":[\"bubblewrap_argv\",\"proxy_port\",\"inbound_port\","
+                         "\"unconfined\",\"landlock_profile\"]}";
+  const char *rootless_scoped = "{\"platform\":\"linux\",\"profile\":\"live-path\","
+                                "\"policy_fields\":[\"bubblewrap_argv\",\"proxy_port\",\"inbound_port\","
+                                "\"unconfined\",\"signal_scope\",\"landlock_profile\",\"abstract_unix_scope\"]}";
+  if (visjail_landlock_abi() >= 3)
+    return visjail_signal_scoped() ? rootless_scoped : rootless;
   return visjail_signal_scoped() ? scoped : fields;
 #else
 #error Unsupported vis-jail platform

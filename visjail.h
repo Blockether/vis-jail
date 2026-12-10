@@ -14,10 +14,17 @@ int visjail_abi_version(void);
 const char *visjail_capabilities(void);
 
 /*
- * Spawn one detached child. VISJAIL_CONFINED enters bubblewrap on Linux or
- * the supplied Seatbelt profile on macOS; without it the child execs directly.
+ * Spawn one detached child. VISJAIL_CONFINED enters bubblewrap or Landlock
+ * on Linux, or Seatbelt on macOS. Without confinement
+ * the child execs directly.
  * argv_blob and env_blob are NUL-separated UTF-8 strings. A confined Linux
- * argv is bubblewrap's complete argv (argv[0], policy flags, --, command).
+ * argv is bubblewrap's complete argv (argv[0], policy flags, --, command), or
+ * a normal absolute executable and arguments with a Landlock profile. That
+ * profile starts with "landlock:off\n" (network off) or "landlock:open\n"
+ * (IP outbound only). Each remaining line is `r`, `rx`, `rw`, or `rwx`, a colon,
+ * and an existing canonical absolute path without a newline. No ports are supported.
+ * Landlock needs ABI 3 or later and closes every inherited FD except the three
+ * standard streams. The child cannot leave its process group.
  * proxy_port and inbound_port create a private Linux network namespace whose only
  * host crossings are those two loopback endpoints. The policy compiler omits its
  * own network-namespace flag whenever this bridge owns the namespace. Result

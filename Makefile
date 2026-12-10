@@ -17,7 +17,7 @@ endif
 .PHONY: all test test-artifact
 all: $(BUILD)/$(LIB)
 
-$(BUILD)/$(LIB): visjail.c visjail.h capabilities.c network_bridge.c network_bridge.h build.sh .bubblewrap-version exports.map bubblewrap_entry.h
+$(BUILD)/$(LIB): visjail.c visjail.h capabilities.c network_bridge.c network_bridge.h landlock_jail.c landlock_jail.h build.sh .bubblewrap-version exports.map bubblewrap_entry.h
 	bash build.sh "$(BUILD)"
 
 test: all
@@ -35,6 +35,17 @@ test-sweep-faults:
 	  tests/unix.c capabilities.c "$(BUILD)/visjail-sweep-faults.o" \
 	  -lsandbox -lutil -o "$(BUILD)/test-sweep-faults"
 	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; "$(BUILD)/test-sweep-faults" "$$(cd "$$tmp" && pwd -P)"
+endif
+
+ifeq ($(UNAME),Linux)
+.PHONY: test-landlock
+test-artifact: test-landlock
+test-landlock: tests/landlock.c
+	mkdir -p "$(BUILD)"
+	$(CC) $(CFLAGS) -std=c11 -Wall -Wextra -Werror -I. $< \
+	  -L"$(ARTIFACT_DIRECTORY)" -Wl,-rpath,"$(abspath $(ARTIFACT_DIRECTORY))" -lvisjail -o "$(BUILD)/test-landlock"
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; mkdir "$$tmp/work"; touch "$$tmp/outside"; \
+	  "$(BUILD)/test-landlock" "$$tmp/work"
 endif
 
 test-artifact: tests/unix.c

@@ -76,7 +76,7 @@ bwrap="$work/bubblewrap-$BUBBLEWRAP_VERSION"
 # library with its main renamed; visjail forks once, and only the child enters
 # that function, so every spawn begins with a pristine copy of its globals.
 python3 - "$bwrap/meson.build" "$here/visjail.c" "$here/bubblewrap_entry.h" \
-  "$here/network_bridge.c" "$here/capabilities.c" "$here/exports.map" <<'PY'
+  "$here/network_bridge.c" "$here/capabilities.c" "$here/exports.map" "$here/landlock_jail.c" <<'PY'
 from pathlib import Path
 import sys
 path = Path(sys.argv[1])
@@ -95,6 +95,7 @@ shared_library(
     %r,
     %r,
     %r,
+    %r,
   ],
   c_args : ['-Dmain=vis_bwrap_main', '-include', %r, '-Wall', '-Wextra', '-Werror'],
   link_args : [%r],
@@ -102,7 +103,7 @@ shared_library(
   install : false,
 )
 
-""" % (sys.argv[2], sys.argv[4], sys.argv[5], sys.argv[3],
+""" % (sys.argv[2], sys.argv[4], sys.argv[5], sys.argv[7], sys.argv[3],
        "-Wl,--version-script=" + sys.argv[6])
 if needle not in text:
     raise SystemExit("bubblewrap meson layout changed")

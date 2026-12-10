@@ -83,7 +83,7 @@ meets every requirement of the host policy.
 | Platform | Profile | Policy fields |
 | --- | --- | --- |
 | `darwin` | `live-path` | `seatbelt_profile`, `owner_mark`, `unconfined` |
-| `linux` | `live-path` | `bubblewrap_argv`, `proxy_port`, `inbound_port`, `unconfined`. The library lists `signal_scope` when the kernel reports Landlock ABI 6 or later. |
+| `linux` | `live-path` | `bubblewrap_argv`, `proxy_port`, `inbound_port`, `unconfined`. Also `landlock_profile` with Landlock ABI 3 or later, and `signal_scope` and `abstract_unix_scope` with ABI 6 or later. |
 | `windows` | `copy-in` | `staged_app`, `private_work`, `private_tmp`, `host_grant`, `network_off` |
 
 Refuse a request if the provider cannot enforce a required field. Windows
@@ -91,7 +91,7 @@ Refuse a request if the provider cannot enforce a required field. Windows
 more whole host directories in place. It cannot satisfy a general live
 host-path policy (per-path rules, denied subpaths). On Linux,
 refuse a request that requires [`signal_scope`][unix-source] when that
-field is absent.
+field is absent. `abstract_unix_scope` applies to the Landlock profile only.
 
 On [macOS and Linux][unix-source], set `VISJAIL_CONFINED` for a confined launch.
 Clear it only for a launch that the host explicitly trusts. Both launch modes
@@ -150,6 +150,21 @@ direction. Otherwise, use a port from `1` to `65535`. Nonzero ports require
 [bridge][bridge-source] creates the private network namespace. It forwards
 IPv4 loopback TCP connections at `proxy_port` from the namespace to the host,
 and at `inbound_port` from the host to the namespace.
+
+For the Linux mode without user or mount namespaces, use a `landlock:off` or
+`landlock:open` profile as described in the [header][header]. This mode grants
+read, write, and execute by path. It cannot subtract an allowed subtree or
+make a path invisible. There is no private PID view, mount tree, or `/tmp`.
+The caller must supply a private scratch path. Stat and other metadata queries
+can see paths that the process cannot open. Inode metadata writes such as
+`chmod` and extended attribute changes are blocked even on writable paths.
+
+This mode blocks creating pathname and abstract sockets. Offline mode still
+permits local stream socket pairs. Open mode permits outbound IPv4 and IPv6
+but not explicit bind. Network bridge ports and keychain sockets are not
+supported. On older kernels without `signal_scope`, signalling individual
+processes is blocked. A child cannot leave its process group; stopping the
+group or reaping the leader ends its remaining members.
 
 ### Windows
 

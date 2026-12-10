@@ -16,6 +16,7 @@
 #include <sys/ioctl.h>
 #if defined(__linux__)
 #include "network_bridge.h"
+#include "landlock_jail.h"
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #endif
@@ -303,7 +304,9 @@ visjail_spawn(const char *argv_blob, int argv_len,
   pid_t owner = getpid();
   int mark_before_ready = confined;
 #else
-  int mark_before_ready = 0;
+  int landlock = profile != NULL && !strncmp(profile, "landlock:", 9);
+  int landlock_abi = 0;
+  int mark_before_ready = confined && landlock;
 #endif
 
   if (result == NULL)
@@ -320,8 +323,16 @@ visjail_spawn(const char *argv_blob, int argv_len,
   if (!confined && profile != NULL && profile[0] != '\0')
     return answer_error(error, error_cap, "seatbelt_profile requires confinement");
 #else
-  if (profile != NULL && profile[0] != '\0')
-    return answer_error(error, error_cap, "unsupported seatbelt_profile; use bubblewrap_argv");
+  if (landlock)
+    {
+      if (!confined || proxy_port || inbound_port)
+        return answer_error(error, error_cap, "Landlock requires confinement and no network bridge ports");
+      landlock_abi = visjail_landlock_abi();
+      if (landlock_abi < 3)
+        return answer_error(error, error_cap, "Linux Landlock ABI 3 or newer is required for the unprivileged jail");
+    }
+  else if (profile != NULL && profile[0] != '\0')
+    return answer_error(error, error_cap, "unsupported seatbelt_profile; use landlock or bubblewrap_argv");
   if (!confined && (proxy_port || inbound_port))
     return answer_error(error, error_cap, "proxy_port and inbound_port require confinement");
 #endif
@@ -416,6 +427,20 @@ visjail_spawn(const char *argv_blob, int argv_len,
         child_fail("execvp");
       }
 #else
+      if (landlock)
+        {
+          close_from_three(ready[1]);
+          if (visjail_landlock_enter(profile, landlock_abi) < 0)
+            {
+              int saved = errno;
+              ssize_t sent;
+              do sent = write(ready[1], &saved, sizeof saved); while (sent < 0 && errno == EINTR);
+              _exit(125);
+            }
+          child_ready(ready[1]);
+          execve(argv[0], argv, env);
+          child_fail("execve");
+        }
       if (scope_signals() != 0)
         child_fail("Landlock signal scope");
       _exit(visjail_linux_bridge_run(argv, argc, proxy_port, inbound_port));
@@ -423,9 +448,28 @@ visjail_spawn(const char *argv_blob, int argv_len,
     }
 
   close(ready[1]); ready[1] = -1;
-  char ready_byte;
+  int ready_value = 0;
   ssize_t received;
-  do received = read(ready[0], &ready_byte, 1); while (received < 0 && errno == EINTR);
+  do received = read(ready[0], &ready_value, sizeof ready_value);
+  while (received < 0 && errno == EINTR);
+#if defined(__linux__)
+  if (mark_before_ready && received != 1)
+    {
+      int saved = received == sizeof ready_value ? ready_value : (received < 0 ? errno : EIO);
+      kill(-pid, SIGKILL);
+      kill(pid, SIGKILL);
+      while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+      close_pair(input);
+      close_pair(output);
+      close_pair(errors);
+      close_pair(ready);
+      if (master >= 0) close(master);
+      if (slave >= 0) close(slave);
+      free_items(argv);
+      free_items(env);
+      return answer_error(error, error_cap, "Cannot enter Linux Landlock and seccomp jail: %s", strerror(saved));
+    }
+#endif
   if (received < 0)
     {
       int saved = errno;
@@ -516,6 +560,19 @@ visjail_wait(int pid, int nohang, int *exit_code)
 {
   int status;
   pid_t answer;
+#if defined(__linux__)
+  /* Keep the child's PID (also its PGID) reserved while ending descendants. */
+  siginfo_t info;
+  int peek;
+  if (pid <= 0) return -EINVAL;
+  memset(&info, 0, sizeof info);
+  do peek = waitid(P_PID, (id_t) pid, &info, WEXITED | WNOWAIT | (nohang ? WNOHANG : 0));
+  while (peek < 0 && errno == EINTR);
+  if (peek < 0) return -errno;
+  if (info.si_pid == 0) return 0;
+  if (getpgid((pid_t) pid) == (pid_t) pid)
+    kill((pid_t) -pid, SIGKILL);
+#endif
   do answer = waitpid((pid_t) pid, &status, nohang ? WNOHANG : 0);
   while (answer < 0 && errno == EINTR);
   if (answer == 0)
