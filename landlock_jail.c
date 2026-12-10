@@ -107,6 +107,15 @@ restrict_paths(const char *entries, int abi)
   int fd = (int) syscall(SYS_landlock_create_ruleset, &rule, size, 0);
   if (fd < 0) return -1;
   int result = -1;
+  /* The already-forked guest can inspect only its own map (Graal needs it
+     at startup). Unlike policy paths, this fixed proc link cannot be swapped. */
+  struct path_rule maps = {FS_READ_FILE, open("/proc/self/maps", O_PATH | O_CLOEXEC)};
+  if (maps.fd < 0) goto close_ruleset;
+  int added = (int) syscall(SYS_landlock_add_rule, fd, 1, &maps, 0);
+  int rule_error = errno;
+  close(maps.fd);
+  errno = rule_error;
+  if (added < 0) goto close_ruleset;
   while (*entries)
     {
       const char *end = strchr(entries, '\n');
@@ -199,10 +208,11 @@ restrict_syscalls(int network, int scope_signals)
     EQ(SYS_fcntl, 0, 5), LOAD(args[1]), EQ(F_SETOWN, 2, 0),
     EQ(F_SETOWN_EX, 1, 0), EQ(F_SETSIG, 0, 1), REJECT(EPERM),
     LOAD(nr),
-    /* The only ioctls this mode supports are common terminal and stream queries. */
-    EQ(SYS_ioctl, 0, 10), LOAD(args[1]), EQ(TCGETS, 7, 0),
-    EQ(TCSETS, 6, 0), EQ(TCSETSW, 5, 0), EQ(TCSETSF, 4, 0),
-    EQ(TIOCGWINSZ, 3, 0), EQ(FIONREAD, 2, 0), EQ(FIONBIO, 1, 0),
+    /* Allow terminal settings, stream queries and descriptor flags. */
+    EQ(SYS_ioctl, 0, 12), LOAD(args[1]), EQ(TCGETS, 9, 0),
+    EQ(TCSETS, 8, 0), EQ(TCSETSW, 7, 0), EQ(TCSETSF, 6, 0),
+    EQ(TIOCGWINSZ, 5, 0), EQ(FIONREAD, 4, 0), EQ(FIONBIO, 3, 0),
+    EQ(FIOCLEX, 2, 0), EQ(FIONCLEX, 1, 0),
     REJECT(EPERM), RET(SECCOMP_RET_ALLOW),
     /* On kernels without signal scoping, only group-directed kill(0) is safe. */
     EQ(scope_signals ? (unsigned) -1 : SYS_kill, 0, 4),

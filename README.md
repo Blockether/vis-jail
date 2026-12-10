@@ -158,6 +158,7 @@ make a path invisible. There is no private PID view, mount tree, or `/tmp`.
 The caller must supply a private scratch path. Stat and other metadata queries
 can see paths that the process cannot open. Inode metadata writes such as
 `chmod` and extended attribute changes are blocked even on writable paths.
+A launched process can read its own `/proc/self/maps`, not other processes' maps.
 
 This mode blocks creating pathname and abstract sockets. It permits private
 stream socket pairs. Open mode permits outbound IPv4 and IPv6

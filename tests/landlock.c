@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -22,7 +23,14 @@ child(int orphan, int online)
 {
   int fd = open("allowed", O_WRONLY | O_CREAT | O_EXCL, 0600);
   CHECK(fd >= 0);
+  CHECK(ioctl(fd, FIOCLEX) == 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+  CHECK(ioctl(fd, FIONCLEX) == 0 && !(fcntl(fd, F_GETFD) & FD_CLOEXEC));
   close(fd);
+  fd = open("/proc/self/maps", O_RDONLY);
+  CHECK(fd >= 0 && close(fd) == 0);
+  char parent_maps[64];
+  snprintf(parent_maps, sizeof parent_maps, "/proc/%ld/maps", (long) getppid());
+  CHECK(open(parent_maps, O_RDONLY) < 0 && errno == EACCES);
   CHECK(open("../outside", O_WRONLY | O_TRUNC) < 0 && errno == EACCES);
   CHECK(open("../outside", O_RDONLY) < 0 && errno == EACCES);
   CHECK(chmod("../outside", 0777) < 0 && errno == EPERM);
