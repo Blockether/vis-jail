@@ -11,13 +11,14 @@
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s (%s)\n", \
   __LINE__, #x, strerror(errno)); exit(1); } } while (0)
 
 static void
-child(int orphan)
+child(int orphan, int online)
 {
   int fd = open("allowed", O_WRONLY | O_CREAT | O_EXCL, 0600);
   CHECK(fd >= 0);
@@ -27,16 +28,34 @@ child(int orphan)
   CHECK(chmod("../outside", 0777) < 0 && errno == EPERM);
   CHECK(kill(getppid(), SIGCONT) < 0 && errno == EPERM);
   CHECK(socket(AF_UNIX, SOCK_STREAM, 0) < 0 && errno == EPERM);
-  CHECK(socket(AF_INET, SOCK_STREAM, 0) < 0 && errno == EPERM);
-  CHECK(socket(AF_INET6, SOCK_DGRAM, 0) < 0 && errno == EPERM);
+  if (online)
+    {
+      fd = socket(AF_INET, SOCK_STREAM, 0);
+      CHECK(fd >= 0 && close(fd) == 0);
+    }
+  else
+    {
+      CHECK(socket(AF_INET, SOCK_STREAM, 0) < 0 && errno == EPERM);
+      CHECK(socket(AF_INET6, SOCK_DGRAM, 0) < 0 && errno == EPERM);
+    }
   CHECK(socket(AF_NETLINK, SOCK_RAW, 0) < 0 && errno == EPERM);
   int fds[2];
   CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, fds) < 0 && errno == EPERM);
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 1, fds) < 0 && errno == EPERM);
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+  struct sockaddr_un peer = {.sun_family = AF_UNIX, .sun_path = "../listener"};
+  struct stat entry;
+  CHECK(stat(peer.sun_path, &entry) == 0 && S_ISSOCK(entry.st_mode));
+  CHECK(connect(fds[0], (struct sockaddr *) &peer, sizeof peer) < 0 &&
+        errno == (online ? EISCONN : EPERM));
+  CHECK(bind(fds[0], (struct sockaddr *) &peer, sizeof peer) < 0 && errno == EPERM);
+  char echo;
+  CHECK(write(fds[0], "P", 1) == 1 && read(fds[1], &echo, 1) == 1 && echo == 'P');
   CHECK(fcntl(fds[0], F_SETOWN, getppid()) < 0 && errno == EPERM);
   close(fds[0]);
   close(fds[1]);
   CHECK(syscall(SYS_ptrace, 0, 0, 0, 0) < 0 && errno == EPERM);
+  if (online) return;
   pid_t consumer = fork();
   CHECK(consumer >= 0);
   if (!consumer)
@@ -52,15 +71,22 @@ child(int orphan)
 int
 main(int argc, char **argv)
 {
-  if (argc == 1 || (argc == 2 && !strcmp(argv[1], "orphan")))
+  if (argc <= 2)
     {
-      child(argc == 2);
+      child(argc == 2, argc == 2 && !strcmp(argv[1], "online"));
       return 0;
     }
   CHECK(argc == 3);
   char self[PATH_MAX], lib[PATH_MAX], artifact[PATH_MAX], blob[PATH_MAX];
   char profile[PATH_MAX * 5], error[512] = {0};
   int r[4], status;
+  int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  CHECK(listener >= 0);
+  struct sockaddr_un peer = {.sun_family = AF_UNIX};
+  int length = snprintf(peer.sun_path, sizeof peer.sun_path, "%s/../listener", argv[1]);
+  CHECK(length > 0 && (size_t) length < sizeof peer.sun_path);
+  CHECK(bind(listener, (struct sockaddr *) &peer, sizeof peer) == 0);
+  CHECK(listen(listener, 1) == 0);
   CHECK(realpath(argv[0], self));
   CHECK(snprintf(blob, sizeof blob, "%s", self) < (int) sizeof blob);
   CHECK(realpath("/lib", lib));
@@ -101,6 +127,23 @@ main(int argc, char **argv)
   CHECK(visjail_read(r[2], &byte, 1) >= 0);
   CHECK(visjail_read(r[2], &byte, 1) == 0);
   CHECK(visjail_close(r[2]) == 0 && visjail_close(r[3]) == 0);
+  CHECK(unlink(allowed) == 0);
+  CHECK(snprintf(profile, sizeof profile, "landlock:open\nrx:/usr/lib\nrx:%s\n"
+                 "rx:%s\nrx:%s\nrw:%s\n", lib, self, artifact, argv[1]) < (int) sizeof profile);
+  CHECK(used + sizeof "online" <= sizeof blob);
+  memcpy(blob + used, "online", sizeof "online");
+  CHECK(visjail_spawn(blob, (int) (used + sizeof "online"), "", 1, argv[1], profile,
+                      VISJAIL_CONFINED, 0, 0, 0, 0, r, error, sizeof error) == 0);
+  CHECK(visjail_close(r[1]) == 0);
+  CHECK(visjail_wait(r[0], 0, &status) == 1);
+  if (status != 0)
+    {
+      int n = visjail_read(r[3], error, sizeof error - 1);
+      if (n > 0) fprintf(stderr, "%s", error);
+      return 1;
+    }
+  CHECK(visjail_close(r[2]) == 0 && visjail_close(r[3]) == 0);
+  CHECK(close(listener) == 0 && unlink(peer.sun_path) == 0);
   puts("PASS Landlock path, syscall, network and process-group isolation");
   return 0;
 }

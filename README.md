@@ -159,8 +159,8 @@ The caller must supply a private scratch path. Stat and other metadata queries
 can see paths that the process cannot open. Inode metadata writes such as
 `chmod` and extended attribute changes are blocked even on writable paths.
 
-This mode blocks creating pathname and abstract sockets. Offline mode still
-permits local stream socket pairs. Open mode permits outbound IPv4 and IPv6
+This mode blocks creating pathname and abstract sockets. It permits private
+stream socket pairs. Open mode permits outbound IPv4 and IPv6
 but not explicit bind. Network bridge ports and keychain sockets are not
 supported. On older kernels without `signal_scope`, signalling individual
 processes is blocked. A child cannot leave its process group; stopping the

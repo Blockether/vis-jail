@@ -218,14 +218,14 @@ restrict_syscalls(int network, int scope_signals)
     EQ(SYS_socket, 0, 5), LOAD(args[0]),
     EQ(network ? AF_INET : (unsigned) -1, 2, 0),
     EQ(network ? AF_INET6 : (unsigned) -1, 1, 0), REJECT(EPERM), RET(SECCOMP_RET_ALLOW),
-    /* Offline, a fresh local pair has no route to a host listener. Python needs it.
-       Online, an unconnected UNIX datagram endpoint could reach a pathname peer. */
-    EQ(SYS_socketpair, 0, 7), LOAD(args[0]), EQ(network ? (unsigned) -1 : AF_UNIX, 1, 0),
-    REJECT(EPERM), LOAD(args[1]),
-    BPF_STMT(BPF_ALU | BPF_AND | BPF_K, ~(SOCK_CLOEXEC | SOCK_NONBLOCK)),
-    EQ(SOCK_STREAM, 1, 0), REJECT(EPERM), RET(SECCOMP_RET_ALLOW),
     DENY(network ? (unsigned) -1 : SYS_connect),
     DENY(SYS_bind),
+    /* A fresh private stream pair has no route to a host listener. Python needs it. */
+    EQ(SYS_socketpair, 0, 11), LOAD(args[0]), EQ(AF_UNIX, 1, 0),
+    REJECT(EPERM), LOAD(args[1]),
+    BPF_STMT(BPF_ALU | BPF_AND | BPF_K, ~(SOCK_CLOEXEC | SOCK_NONBLOCK)),
+    EQ(SOCK_STREAM, 1, 0), REJECT(EPERM), LOAD(args[2]), EQ(0, 1, 0), REJECT(EPERM),
+    RET(SECCOMP_RET_ALLOW),
     RET(SECCOMP_RET_ALLOW),
   };
   struct sock_fprog program = {(unsigned short) (sizeof rules / sizeof *rules), rules};
