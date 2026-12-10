@@ -45,7 +45,7 @@ test-landlock: tests/landlock.c
 	$(CC) $(CFLAGS) -std=c11 -Wall -Wextra -Werror -I. $< \
 	  -L"$(ARTIFACT_DIRECTORY)" -Wl,-rpath,"$(abspath $(ARTIFACT_DIRECTORY))" -lvisjail -o "$(BUILD)/test-landlock"
 	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; mkdir "$$tmp/work"; touch "$$tmp/outside"; \
-	  "$(BUILD)/test-landlock" "$$tmp/work"
+	  "$(BUILD)/test-landlock" "$$tmp/work" "$(abspath $(ARTIFACT_DIRECTORY))"
 endif
 
 test-artifact: tests/unix.c

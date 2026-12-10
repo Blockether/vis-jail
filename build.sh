@@ -116,7 +116,7 @@ PKG_CONFIG_LIBDIR="$work/pkg" CC=cc meson setup "$bwrap/_build" "$bwrap" \
   -Dman=disabled \
   -Dselinux=disabled \
   -Db_staticpic=true
-meson compile -C "$bwrap/_build"
+meson compile -C "$bwrap/_build" -j "${VIS_BUILD_JOBS:-2}"
 install -Dm755 "$bwrap/_build/libvisjail.so" "$out/$lib"
 cp "$bwrap/COPYING" "$out/licenses/bubblewrap-LGPL-2.1-or-later.txt"
 cp "$cap/License" "$out/licenses/libcap-license.txt"

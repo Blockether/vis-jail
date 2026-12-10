@@ -57,14 +57,16 @@ main(int argc, char **argv)
       child(argc == 2);
       return 0;
     }
-  CHECK(argc == 2);
-  char self[PATH_MAX], lib[PATH_MAX], blob[PATH_MAX], profile[PATH_MAX * 4], error[512] = {0};
+  CHECK(argc == 3);
+  char self[PATH_MAX], lib[PATH_MAX], artifact[PATH_MAX], blob[PATH_MAX];
+  char profile[PATH_MAX * 5], error[512] = {0};
   int r[4], status;
   CHECK(realpath(argv[0], self));
   CHECK(snprintf(blob, sizeof blob, "%s", self) < (int) sizeof blob);
   CHECK(realpath("/lib", lib));
+  CHECK(realpath(argv[2], artifact));
   CHECK(snprintf(profile, sizeof profile, "landlock:off\nrx:/usr/lib\nrx:%s\n"
-                 "rx:%s\nrw:%s\n", lib, self, argv[1]) < (int) sizeof profile);
+                 "rx:%s\nrx:%s\nrw:%s\n", lib, self, artifact, argv[1]) < (int) sizeof profile);
   if (visjail_spawn(blob, (int) strlen(blob) + 1, "", 1, argv[1], profile,
                     VISJAIL_CONFINED, 0, 0, 0, 0, r, error, sizeof error) < 0)
     {
