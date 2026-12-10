@@ -158,9 +158,10 @@ empty directory on a fixed local drive. Use `visjail_windows_stage` to copy
 the application files to relative paths under `app`. Call `visjail_windows_seal`
 before launch. The child cannot write to `app`. Use `windows:<context-id>` as
 the profile. Pass the absolute path to a staged executable, an executable
-under the Windows System32 directory, or an executable under the native
-Program Files directory. Use Program Files for an installed program such as
-PowerShell 7, so that you do not copy it into each context. The library reads
+under the Windows System32 directory, under the native Program Files directory,
+or under a read-only host grant. A writable grant does not allow launching its
+executables. Use Program Files for an installed program such as PowerShell 7,
+so that you do not copy it into each context. The library reads
 the Program Files path from the OS. It trusts the access control of that tree:
 by default, only administrators can change it. An installer that gives users
 write access to a subdirectory also lets them change what the child runs. The

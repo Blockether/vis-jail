@@ -763,6 +763,14 @@ static int granted_directory(Context *c, const wchar_t *path) {
     return 0;
 }
 
+/* A read grant can host an installed interpreter. A project write grant
+ * must not become an executable launch root. */
+static int granted_program(Context *c, const wchar_t *path) {
+    Grant *g;
+    for (g = c->grants; g; g = g->next) if (!g->write && inside(path, g->path)) return 1;
+    return 0;
+}
+
 static void grant_free(Grant *g) {
     if (g->handle && g->handle != INVALID_HANDLE_VALUE) CloseHandle(g->handle);
     LocalFree(g->label); free(g->path); free(g);
@@ -1393,7 +1401,8 @@ int visjail_spawn(const char *argv_blob, int argv_len, const char *env_blob, int
         UINT system_length = GetSystemDirectoryW(system_directory, MAX_PATH + 1);
         HANDLE directory_handle;
         if (!system_length || system_length > MAX_PATH ||
-            (!inside(args[0], app) && !inside(args[0], system_directory) && !inside(args[0], program_files)) ||
+            (!inside(args[0], app) && !inside(args[0], system_directory) &&
+             !inside(args[0], program_files) && !granted_program(c, args[0])) ||
             (_wcsicmp(directory, work) && _wcsicmp(directory, tmp) && _wcsicmp(directory, app) &&
              !inside(directory, work) && !inside(directory, tmp) && !inside(directory, app) &&
              !granted_directory(c, directory))) {
@@ -1403,7 +1412,7 @@ int visjail_spawn(const char *argv_blob, int argv_len, const char *env_blob, int
         directory_handle = regular(directory, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, 1);
         if (directory_handle == INVALID_HANDLE_VALUE || !pin_handle(&launch_pins, directory_handle)) goto fail;
         /* Windows servicing hardlinks System32 files into WinSxS. The OS-derived
-         * system baseline permits those links; staged and Program Files files do not.
+         * system baseline permits those links; other executable roots do not.
          * Program Files is the administrator-installed program tree of the OS. */
         directory_handle = regular(args[0], FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
             inside(args[0], system_directory) ? -1 : 0);

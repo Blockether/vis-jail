@@ -162,8 +162,9 @@ int wmain(int argc, wchar_t **argv) {
     CHECK(visjail_windows_stage(context, input, "data/input.txt", error, sizeof(error)) == 0);
     /* Host directories next to the jail directory: one writable tree, one readable tree. */
     wchar_t root[CAP], granted[CAP], nested[CAP], existing[CAP], created[CAP], readable[CAP], read_file[CAP],
-        read_new[CAP], moved[CAP];
+        read_new[CAP], moved[CAP], readable_exe[CAP], writable_exe[CAP];
     char granted8[CAP], nested8[CAP], existing8[CAP], created8[CAP], readable8[CAP], read_file8[CAP], read_new8[CAP];
+    char readable_exe8[CAP], writable_exe8[CAP];
     wchar_t *slash = NULL;
     CHECK(wcscpy_s(root, CAP, argv[1]) == 0 && (slash = wcsrchr(root, L'\\')) != NULL);
     *slash = 0;
@@ -176,6 +177,10 @@ int wmain(int argc, wchar_t **argv) {
           swprintf_s(read_new, CAP, L"%ls\\new.txt", readable) > 0 &&
           swprintf_s(moved, CAP, L"%ls\\grant-moved", root) > 0);
     CHECK(CreateDirectoryW(granted, NULL) && CreateDirectoryW(nested, NULL) && CreateDirectoryW(readable, NULL));
+    CHECK(swprintf_s(readable_exe, CAP, L"%ls\\guest.exe", readable) > 0 &&
+          swprintf_s(writable_exe, CAP, L"%ls\\guest.exe", granted) > 0);
+    CHECK(CopyFileW(argv[2], readable_exe, TRUE) && CopyFileW(argv[2], writable_exe, TRUE));
+    utf8(readable_exe, readable_exe8); utf8(writable_exe, writable_exe8);
     make_file(existing); make_file(read_file);
     utf8(granted, granted8); utf8(nested, nested8); utf8(existing, existing8); utf8(created, created8);
     utf8(readable, readable8); utf8(read_file, read_file8); utf8(read_new, read_new8);
@@ -210,6 +215,13 @@ int wmain(int argc, wchar_t **argv) {
     probe(token);
     probe(denial);
     probe(metadata);
+    {
+        const char *read_program[] = {readable_exe8, "grant-read", read_file8, read_new8, NULL};
+        const char *write_program[] = {writable_exe8, "token", NULL};
+        CHECK(spawn_in(refused, write_program, work) < 0);
+        error[0] = '\0';
+        probe(read_program);
+    }
     {
         /* An administrator-installed program runs from Program Files without a copy. */
         PWSTR files = NULL;
@@ -248,7 +260,7 @@ int wmain(int argc, wchar_t **argv) {
     tree(guest);
     CHECK(visjail_windows_destroy(context) == 0);
     context = 0;
-    released(granted); released(existing); released(readable); released(read_file);
+    released(granted); released(existing); released(readable); released(read_file); released(readable_exe);
     CHECK(MoveFileW(granted, moved));
     puts(caps);
     puts("PASS Windows copy-in, host grants, denial, sealed metadata and process-tree cleanup");
