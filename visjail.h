@@ -23,10 +23,14 @@ const char *visjail_capabilities(void);
  * profile starts with "landlock:off\n" (network off) or "landlock:open\n"
  * (IP outbound only). A `landlock:shell-off` or `landlock:shell-open` line
  * lets shells change inode modes and times but grants no access to /proc.
+ * A `landlock:program-off` or `landlock:program-open` line adds Unix sockets
+ * (socket, bind, listen, connect, socketpair), setsid and setpgid for a
+ * reviewed program and its daemons, and lets the first process read its own
+ * /proc/self/maps. Grant /dev/shm by path for shared memory.
  * Each remaining line is `r`, `rx`, `rw`, or `rwx`, a colon,
  * and an existing canonical absolute path without a newline. No ports are supported.
  * Landlock needs ABI 3 or later and closes every inherited FD except the three
- * standard streams. The child cannot leave its process group.
+ * standard streams. Outside program profiles, the child cannot leave its process group.
  * proxy_port and inbound_port create a private Linux network namespace whose only
  * host crossings are those two loopback endpoints. The policy compiler omits its
  * own network-namespace flag whenever this bridge owns the namespace. Result

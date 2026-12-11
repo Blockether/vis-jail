@@ -169,6 +169,18 @@ supported. On older kernels without `signal_scope`, signalling individual
 processes is blocked. A child cannot leave its process group; stopping the
 group or reaping the leader ends its remaining members.
 
+The program profiles `landlock:program-off` and `landlock:program-open` run a
+reviewed program such as a browser and its daemon. They have the shell
+profile's mode and time changes, and the first process can read its own
+`/proc/self/maps`. They also allow Unix sockets of every type: `socket`,
+`bind`, `listen`, `connect` and `socketpair`. A socket file can only be made in
+a writable path. Landlock does not mediate `connect` to an existing socket
+path, so the program can reach any listening Unix socket it can name, such as
+a container daemon socket. `setsid` and `setpgid` are allowed, so a
+descendant can leave the process group, and stopping the group does not reach
+it. Grant `/dev/shm` by path for POSIX shared memory. With Landlock ABI 4 or
+later, binding a TCP port is refused; ABI 3 cannot refuse it.
+
 ### Windows
 
 Call [`visjail_windows_create`][header] with the absolute path to an existing

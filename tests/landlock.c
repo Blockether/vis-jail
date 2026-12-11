@@ -8,14 +8,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <netinet/in.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/wait.h>
 #include <sys/xattr.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+#ifndef SYS_landlock_create_ruleset
+#define SYS_landlock_create_ruleset 444
+#endif
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s (%s)\n", \
   __LINE__, #x, strerror(errno)); exit(1); } } while (0)
@@ -96,9 +103,117 @@ child(int orphan, int online, int shell)
   if (!orphan) for (;;) pause();
 }
 
+/* Program profiles: shell relaxations plus Unix sockets, sessions and /dev/shm. */
+static void
+program_child(int online)
+{
+  int fd = open("allowed", O_WRONLY | O_CREAT | O_EXCL, 0600);
+  CHECK(fd >= 0);
+  CHECK(fchmod(fd, 0700) == 0 && utimensat(AT_FDCWD, "allowed", NULL, 0) == 0);
+  CHECK(fchown(fd, getuid(), getgid()) < 0 && errno == EPERM);
+  CHECK(fsetxattr(fd, "user.test", "x", 1, 0) < 0 && errno == EPERM);
+  CHECK(mount(NULL, ".", NULL, MS_PRIVATE, NULL) < 0 && errno == EPERM);
+  close(fd);
+  fd = open("/proc/self/maps", O_RDONLY);
+  CHECK(fd >= 0 && close(fd) == 0);
+  char parent_maps[64];
+  snprintf(parent_maps, sizeof parent_maps, "/proc/%ld/maps", (long) getppid());
+  CHECK(open(parent_maps, O_RDONLY) < 0 && errno == EACCES);
+  CHECK(open("../outside", O_WRONLY | O_TRUNC) < 0 && errno == EACCES);
+  CHECK(open("../outside", O_RDONLY) < 0 && errno == EACCES);
+  CHECK(kill(getppid(), SIGCONT) < 0 && errno == EPERM);
+  CHECK(syscall(SYS_ptrace, 0, 0, 0, 0) < 0 && errno == EPERM);
+  CHECK(socket(AF_NETLINK, SOCK_RAW, 0) < 0 && errno == EPERM);
+  int types[] = {SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET};
+  int fds[2];
+  for (size_t i = 0; i < sizeof types / sizeof *types; i++)
+    {
+      fd = socket(AF_UNIX, types[i] | SOCK_CLOEXEC, 0);
+      CHECK(fd >= 0 && close(fd) == 0);
+      CHECK(socketpair(AF_UNIX, types[i], 0, fds) == 0);
+      CHECK(close(fds[0]) == 0 && close(fds[1]) == 0);
+    }
+  CHECK(socketpair(AF_INET, SOCK_STREAM, 0, fds) < 0 && errno == EPERM);
+  /* A daemon socket in a writable path: bind, listen, connect, accept. */
+  struct sockaddr_un local = {.sun_family = AF_UNIX, .sun_path = "daemon.sock"};
+  int server = socket(AF_UNIX, SOCK_STREAM, 0);
+  CHECK(server >= 0);
+  CHECK(bind(server, (struct sockaddr *) &local, sizeof local) == 0);
+  CHECK(listen(server, 1) == 0);
+  int client = socket(AF_UNIX, SOCK_STREAM, 0);
+  CHECK(client >= 0 && connect(client, (struct sockaddr *) &local, sizeof local) == 0);
+  int accepted = accept(server, NULL, NULL);
+  char echo;
+  CHECK(accepted >= 0 && write(client, "P", 1) == 1 && read(accepted, &echo, 1) == 1 && echo == 'P');
+  CHECK(close(accepted) == 0 && close(client) == 0 && close(server) == 0);
+  CHECK(unlink("daemon.sock") == 0);
+  /* Landlock still refuses a socket file outside the writable paths. */
+  struct sockaddr_un outside = {.sun_family = AF_UNIX, .sun_path = "../outside.sock"};
+  server = socket(AF_UNIX, SOCK_STREAM, 0);
+  CHECK(server >= 0);
+  CHECK(bind(server, (struct sockaddr *) &outside, sizeof outside) < 0 && errno == EACCES);
+  CHECK(close(server) == 0);
+  const struct sockaddr_un abstract = {.sun_family = AF_UNIX, .sun_path = "\0vis-program-test"};
+  server = socket(AF_UNIX, SOCK_STREAM, 0);
+  CHECK(server >= 0 && bind(server, (const struct sockaddr *) &abstract, sizeof abstract) == 0);
+  CHECK(close(server) == 0);
+  /* Accepted limit: Landlock does not mediate connect to an existing socket path. */
+  struct sockaddr_un peer = {.sun_family = AF_UNIX, .sun_path = "../listener"};
+  client = socket(AF_UNIX, SOCK_STREAM, 0);
+  CHECK(client >= 0 && connect(client, (struct sockaddr *) &peer, sizeof peer) == 0);
+  CHECK(close(client) == 0);
+  int abi = (int) syscall(SYS_landlock_create_ruleset, NULL, 0, 1);
+  if (online)
+    {
+      struct sockaddr_in any = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+      fd = socket(AF_INET, SOCK_STREAM, 0);
+      CHECK(fd >= 0);
+      if (abi >= 4) CHECK(bind(fd, (struct sockaddr *) &any, sizeof any) < 0 && errno == EACCES);
+      CHECK(close(fd) == 0);
+    }
+  else
+    {
+      CHECK(socket(AF_INET, SOCK_STREAM, 0) < 0 && errno == EPERM);
+      CHECK(socket(AF_INET6, SOCK_DGRAM, 0) < 0 && errno == EPERM);
+    }
+  /* Shared memory under the granted /dev/shm. */
+  char shm[64];
+  snprintf(shm, sizeof shm, "/dev/shm/visjail-test-%ld", (long) getpid());
+  fd = open(shm, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  CHECK(fd >= 0 && ftruncate(fd, 4096) == 0 && fchmod(fd, 0600) == 0);
+  char *map = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  CHECK(map != MAP_FAILED);
+  map[0] = 'S';
+  CHECK(munmap(map, 4096) == 0 && close(fd) == 0 && unlink(shm) == 0);
+  /* A daemon may form its own group and session. */
+  pid_t daemon = fork();
+  CHECK(daemon >= 0);
+  if (!daemon)
+    {
+      CHECK(setpgid(0, 0) == 0 && getpgrp() == getpid());
+      pid_t leader = fork();
+      CHECK(leader >= 0);
+      if (!leader)
+        {
+          CHECK(setsid() == getpid());
+          _exit(0);
+        }
+      int status;
+      CHECK(waitpid(leader, &status, 0) == leader && WIFEXITED(status) && !WEXITSTATUS(status));
+      _exit(0);
+    }
+  int status;
+  CHECK(waitpid(daemon, &status, 0) == daemon && WIFEXITED(status) && !WEXITSTATUS(status));
+}
+
 int
 main(int argc, char **argv)
 {
+  if (argc == 2 && !strncmp(argv[1], "program-", 8))
+    {
+      program_child(!strcmp(argv[1], "program-open"));
+      return 0;
+    }
   if (argc <= 2)
     {
       int shell = argc == 2 && !strncmp(argv[1], "shell", 5);
@@ -107,7 +222,7 @@ main(int argc, char **argv)
       return 0;
     }
   CHECK(argc == 3);
-  char self[PATH_MAX], lib[PATH_MAX], artifact[PATH_MAX], blob[PATH_MAX];
+  char self[PATH_MAX], lib[PATH_MAX], artifact[PATH_MAX], blob[PATH_MAX], shm[PATH_MAX];
   char profile[PATH_MAX * 5], error[512] = {0};
   int r[4], status;
   int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -116,11 +231,12 @@ main(int argc, char **argv)
   int length = snprintf(peer.sun_path, sizeof peer.sun_path, "%s/../listener", argv[1]);
   CHECK(length > 0 && (size_t) length < sizeof peer.sun_path);
   CHECK(bind(listener, (struct sockaddr *) &peer, sizeof peer) == 0);
-  CHECK(listen(listener, 1) == 0);
+  CHECK(listen(listener, 8) == 0);
   CHECK(realpath(argv[0], self));
   CHECK(snprintf(blob, sizeof blob, "%s", self) < (int) sizeof blob);
   CHECK(realpath("/lib", lib));
   CHECK(realpath(argv[2], artifact));
+  CHECK(realpath("/dev/shm", shm));
   CHECK(snprintf(profile, sizeof profile, "landlock:off\nrx:/usr/lib\nrx:%s\n"
                  "rx:%s\nrx:%s\nrw:%s\n", lib, self, artifact, argv[1]) < (int) sizeof profile);
   if (visjail_spawn(blob, (int) strlen(blob) + 1, "", 1, argv[1], profile,
@@ -173,13 +289,15 @@ main(int argc, char **argv)
       return 1;
     }
   CHECK(visjail_close(r[2]) == 0 && visjail_close(r[3]) == 0);
-  const char *shell_modes[] = {"shell-off", "shell-open"};
+  const char *shell_modes[] = {"shell-off", "shell-open", "program-off", "program-open"};
   for (size_t i = 0; i < sizeof shell_modes / sizeof *shell_modes; i++)
     {
       CHECK(unlink(allowed) == 0);
       const char *mode = shell_modes[i];
+      int program = !strncmp(mode, "program-", 8);
       CHECK(snprintf(profile, sizeof profile, "landlock:%s\nrx:/usr/lib\nrx:%s\n"
-                     "rx:%s\nrx:%s\nrw:%s\n", mode, lib, self, artifact, argv[1]) < (int) sizeof profile);
+                     "rx:%s\nrx:%s\nrw:%s\n%s%s%s", mode, lib, self, artifact, argv[1],
+                     program ? "rw:" : "", program ? shm : "", program ? "\n" : "") < (int) sizeof profile);
       size_t arg_size = strlen(mode) + 1;
       CHECK(used + arg_size <= sizeof blob);
       memcpy(blob + used, mode, arg_size);
@@ -198,6 +316,6 @@ main(int argc, char **argv)
       CHECK(visjail_close(r[2]) == 0 && visjail_close(r[3]) == 0);
     }
   CHECK(close(listener) == 0 && unlink(peer.sun_path) == 0);
-  puts("PASS Landlock path, syscall, network and process-group isolation");
+  puts("PASS Landlock path, syscall, network, process-group and program isolation");
   return 0;
 }

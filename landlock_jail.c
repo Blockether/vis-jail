@@ -96,11 +96,16 @@ invalid:
   return -1;
 }
 
+#define NET_BIND_TCP (1ULL << 0)
+
 static int
-restrict_paths(const char *entries, int abi, int shell)
+restrict_paths(const char *entries, int abi, int shell, int program)
 {
   struct ruleset rule = {(1ULL << 15) - 1, 0, 0};
   if (abi >= 5) rule.fs |= FS_IOCTL_DEV;
+  /* Program profiles open bind for Unix sockets. Seccomp cannot see the family
+     of bind, so Landlock refuses every TCP port where the kernel can. */
+  if (program && abi >= 4) rule.net = NET_BIND_TCP;
   if (abi >= 6) rule.scoped = 3; /* Abstract UNIX sockets and signals. */
   size_t size = abi >= 6 ? sizeof rule : offsetof(struct ruleset, scoped);
   if (abi < 4) size = sizeof rule.fs;
@@ -109,7 +114,7 @@ restrict_paths(const char *entries, int abi, int shell)
   int result = -1;
   /* The already-forked guest can inspect only its own map (Graal needs it
      at startup). Unlike policy paths, this fixed proc link cannot be swapped. */
-  if (!shell)
+  if (!shell || program)
     {
       struct path_rule maps = {FS_READ_FILE, open("/proc/self/maps", O_PATH | O_CLOEXEC)};
       if (maps.fd < 0) goto close_ruleset;
@@ -151,10 +156,11 @@ close_ruleset:
 #define REJECT(error) RET(SECCOMP_RET_ERRNO | (error))
 #define DENY(call) EQ((call), 0, 1), REJECT(EPERM)
 #define STRICT(call) DENY(shell ? (unsigned) -1 : (call))
+#define CONTAINED(call) DENY(program ? (unsigned) -1 : (call))
 #define SELF(call) EQ((call), 0, 4), LOAD(args[0]), EQ(0, 1, 0), REJECT(EPERM), RET(SECCOMP_RET_ALLOW)
 
 static int
-restrict_syscalls(int network, int scope_signals, int shell)
+restrict_syscalls(int network, int scope_signals, int shell, int program)
 {
   /* Check the architecture before decoding syscalls. x86 x32 shares the audit tag. */
   struct sock_filter rules[] = {
@@ -168,7 +174,9 @@ restrict_syscalls(int network, int scope_signals, int shell)
     DENY(SYS_unshare), DENY(SYS_setns), DENY(SYS_bpf), DENY(SYS_userfaultfd),
     DENY(SYS_keyctl), DENY(SYS_add_key), DENY(SYS_request_key),
     DENY(SYS_perf_event_open), DENY(SYS_open_by_handle_at),
-    DENY(SYS_setsid), DENY(SYS_setpgid), DENY(SYS_capset),
+    /* Program daemons start their own sessions. Their descendants then leave
+       the group that the host signals. */
+    CONTAINED(SYS_setsid), CONTAINED(SYS_setpgid), DENY(SYS_capset),
     DENY(SYS_init_module), DENY(SYS_finit_module), DENY(SYS_delete_module),
     DENY(SYS_reboot), DENY(SYS_swapon), DENY(SYS_swapoff),
     DENY(SYS_quotactl), DENY(SYS_acct),
@@ -230,13 +238,18 @@ restrict_syscalls(int network, int scope_signals, int shell)
     /* No pidfd from the host is part of the child ABI. */
     DENY(SYS_pidfd_send_signal),
 #endif
-    EQ(SYS_socket, 0, 5), LOAD(args[0]),
+    EQ(SYS_socket, 0, 6), LOAD(args[0]),
+    EQ(program ? AF_UNIX : (unsigned) -1, 3, 0),
     EQ(network ? AF_INET : (unsigned) -1, 2, 0),
     EQ(network ? AF_INET6 : (unsigned) -1, 1, 0), REJECT(EPERM), RET(SECCOMP_RET_ALLOW),
-    DENY(network ? (unsigned) -1 : SYS_connect),
+    /* Landlock does not mediate connect to an existing Unix socket path. */
+    DENY(network || program ? (unsigned) -1 : SYS_connect),
     /* Seccomp cannot inspect the address family of bind or the socket behind its fd.
-       A private Unix socket pair can also bind, so do not open bind in either profile. */
-    DENY(SYS_bind),
+       A private Unix socket pair can also bind, so only program profiles open it. */
+    CONTAINED(SYS_bind),
+    /* Program profiles allow every Unix socket pair type. */
+    EQ(program ? SYS_socketpair : (unsigned) -1, 0, 4), LOAD(args[0]),
+    EQ(AF_UNIX, 1, 0), REJECT(EPERM), RET(SECCOMP_RET_ALLOW),
     /* A fresh private stream pair has no route to a host listener. Python needs it. */
     EQ(SYS_socketpair, 0, 11), LOAD(args[0]), EQ(AF_UNIX, 1, 0),
     REJECT(EPERM), LOAD(args[1]),
@@ -245,8 +258,8 @@ restrict_syscalls(int network, int scope_signals, int shell)
     RET(SECCOMP_RET_ALLOW),
     RET(SECCOMP_RET_ALLOW),
   };
-  struct sock_fprog program = {(unsigned short) (sizeof rules / sizeof *rules), rules};
-  return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program, 0, 0);
+  struct sock_fprog filter = {(unsigned short) (sizeof rules / sizeof *rules), rules};
+  return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter, 0, 0);
 }
 
 static int
@@ -265,8 +278,10 @@ visjail_landlock_enter(const char *profile, int abi)
   const char *entries;
   if (strncmp(profile, "landlock:", 9)) { errno = EINVAL; return -1; }
   profile += 9;
-  int shell = !strncmp(profile, "shell-", 6);
-  if (shell) profile += 6;
+  int program = !strncmp(profile, "program-", 8);
+  if (program) profile += 8;
+  int shell = program || !strncmp(profile, "shell-", 6);
+  if (shell && !program) profile += 6;
   int network;
   if (!strncmp(profile, "off\n", 4)) { entries = profile + 4; network = 0; }
   else if (!strncmp(profile, "open\n", 5)) { entries = profile + 5; network = 1; }
@@ -277,6 +292,6 @@ visjail_landlock_enter(const char *profile, int abi)
   const struct __user_cap_data_struct empty[2] = {{0}};
   if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 || syscall(SYS_capset, &caps, empty) < 0)
     return -1;
-  if (restrict_paths(entries, abi, shell) < 0) return -1;
-  return restrict_syscalls(network, abi >= 6, shell);
+  if (restrict_paths(entries, abi, shell, program) < 0) return -1;
+  return restrict_syscalls(network, abi >= 6, shell, program);
 }
