@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -80,8 +81,9 @@ add(char *blob, size_t cap, size_t *used, const char *arg)
   *used += len;
 }
 
-static void
-spawn(int r[4], int flags, const char *mode, const char *arg)
+static int
+spawn_fds(int r[4], int flags, const char *mode, const char *arg,
+          const visjail_fd *fds, int count)
 {
   char blob[PATH_MAX * 4], error[512] = {0};
   size_t used = 0;
@@ -101,13 +103,33 @@ spawn(int r[4], int flags, const char *mode, const char *arg)
   add(blob, sizeof blob, &used, mode);
   if (arg)
     add(blob, sizeof blob, &used, arg);
+  if (fds || count)
+    return visjail_spawn_v2(blob, (int) used, "", 1, "/", flags ? profile : NULL,
+                            flags, 0, 0, proxy_port, inbound_port, NULL, 0,
+                            fds, count, r, error, sizeof error);
   if (visjail_spawn(blob, (int) used, "", 1, "/", flags ? profile : NULL, flags, 0, 0, proxy_port, inbound_port,
       r, error, sizeof error) != 0)
     {
       fprintf(stderr, "spawn: %s\n", error);
       exit(1);
     }
+  return 0;
+}
+
+static void
+spawn(int r[4], int flags, const char *mode, const char *arg)
+{
+  CHECK(spawn_fds(r, flags, mode, arg, NULL, 0) == 0);
   CHECK(visjail_close(r[1]) == 0);
+}
+
+static int
+launch(int r[4], const visjail_launch_op *ops, int count, int flags)
+{
+  char blob[PATH_MAX + 8], error[256];
+  int length = snprintf(blob, sizeof blob, "%s%cops", self, 0);
+  return visjail_spawn_v2(blob, length + 1, "", 1, "/", NULL, flags, 0, 0, 0, 0,
+                          ops, count, NULL, 0, r, error, sizeof error);
 }
 
 static void
@@ -122,6 +144,66 @@ finish(int r[4], int expected)
   CHECK(status == expected);
   CHECK(visjail_close(r[2]) == 0);
   CHECK(visjail_close(r[3]) == 0);
+}
+
+static void
+test_launch_ops(void)
+{
+  int r[4];
+  visjail_launch_op ops[] = {
+    {VISJAIL_SETPGID, 0, 0, 0}, {VISJAIL_UMASK, 0, 0077, 0},
+    {VISJAIL_SETRLIMIT, RLIMIT_CORE, 0, 0}, {VISJAIL_RESET_SIGNAL, SIGPIPE, 0, 0},
+    {VISJAIL_NICE, 0, 19, 0}
+  };
+  visjail_launch_op bad[] = {
+    {999, 0, 0, 0}, {VISJAIL_SETPGID, 1, 0, 0}, {VISJAIL_UMASK, 0, 01000, 0},
+    {VISJAIL_SETRLIMIT, -1, 0, 0}, {VISJAIL_SETRLIMIT, RLIMIT_CORE, 2, 1},
+    {VISJAIL_RESET_SIGNAL, SIGKILL, 0, 0}, {VISJAIL_NICE, 0, -1, 0}
+  };
+  for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)
+    CHECK(launch(r, &bad[i], 1, 0) < 0 && r[0] == -1);
+  CHECK(launch(r, NULL, 1, 0) < 0);
+  CHECK(launch(r, ops, VISJAIL_MAX_OPS + 1, 0) < 0);
+  visjail_launch_op raise_limit[] = {
+    {VISJAIL_SETRLIMIT, RLIMIT_CORE, 0, 0}, {VISJAIL_SETRLIMIT, RLIMIT_CORE, 1, 1}
+  };
+  CHECK(launch(r, raise_limit, 2, 0) < 0 && r[0] == -1);
+  CHECK(launch(r, ops, 1, VISJAIL_PTY) < 0);
+  void (*saved)(int) = signal(SIGPIPE, SIG_IGN);
+  CHECK(saved != SIG_ERR && launch(r, ops, 5, 0) == 0);
+  CHECK(signal(SIGPIPE, saved) != SIG_ERR);
+  CHECK(visjail_close(r[1]) == 0);
+  finish(r, 0);
+}
+
+static void
+pass_fds(int flags)
+{
+  int r[4], pair[2], extra = open("/dev/null", O_RDONLY);
+  char numbers[64];
+  CHECK(extra >= 3 && pipe(pair) == 0);
+  CHECK(fcntl(pair[0], F_SETFD, FD_CLOEXEC) == 0);
+  visjail_fd maps[11] = {{pair[0], pair[1]}, {pair[1], pair[0]}, {extra, extra}};
+  int hidden = open("/dev/null", O_RDONLY);
+  CHECK(hidden >= 3);
+  snprintf(numbers, sizeof numbers, "%d,%d,%d,%d", pair[1], pair[0], extra, hidden);
+  /* Cover all eight pipe ends, including the readiness writer. */
+  for (int i = 0; i < 8; i++)
+    maps[i + 3] = (visjail_fd){extra, hidden + i + 1};
+  CHECK(spawn_fds(r, flags, "mapped", numbers, maps, 11) == 0);
+  CHECK(visjail_close(r[1]) == 0);
+  finish(r, 0);
+  CHECK(fcntl(pair[0], F_GETFD) == FD_CLOEXEC);
+  CHECK(close(hidden) == 0);
+  visjail_fd invalid[] = {{extra, 0}, {extra, 1}, {extra, 2}, {hidden, 3}, {-1, 3}};
+  for (size_t i = 0; i < sizeof invalid / sizeof *invalid; i++)
+    CHECK(spawn_fds(r, flags, "mapped", numbers, invalid + i, 1) < 0 && r[0] == -1);
+  CHECK(spawn_fds(r, flags, "mapped", numbers, maps, VISJAIL_MAX_FDS + 1) < 0);
+  maps[1].target_fd = maps[0].target_fd;
+  CHECK(spawn_fds(r, flags, "mapped", numbers, maps, 2) < 0);
+  CHECK(spawn_fds(r, flags, "mapped", numbers, NULL, 1) < 0);
+  CHECK(spawn_fds(r, flags, "mapped", numbers, maps, -1) < 0);
+  CHECK(close(pair[0]) == 0 && close(pair[1]) == 0 && close(extra) == 0);
 }
 
 static void
@@ -196,6 +278,7 @@ bridge_guest(const char *ports)
   char byte;
   alarm(15);
   CHECK(sscanf(ports, "%d:%d", &outbound, &inbound) == 2);
+  CHECK(read(42, &byte, 1) == 0);
   int server = listener(&inbound);
   CHECK(write(STDOUT_FILENO, "R", 1) == 1);
   int peer = connect_local(outbound);
@@ -212,7 +295,10 @@ bridge(void)
   int r[4], server = listener(&proxy_port), reserved = listener(&inbound_port);
   CHECK(snprintf(ports, sizeof ports, "%d:%d", proxy_port, inbound_port) < (int)sizeof ports);
   CHECK(close(reserved) == 0);
-  spawn(r, VISJAIL_CONFINED, "bridge", ports);
+  visjail_fd map = {open("/dev/null", O_RDONLY), 42};
+  CHECK(map.source_fd >= 3);
+  CHECK(spawn_fds(r, VISJAIL_CONFINED, "bridge", ports, &map, 1) == 0);
+  CHECK(close(map.source_fd) == 0 && visjail_close(r[1]) == 0);
   CHECK(visjail_poll(r[2], 10000) == 1 && visjail_read(r[2], &byte, 1) == 1 && byte == 'R');
   CHECK(visjail_poll(server, 10000) == 1);
   int peer = accept(server, NULL, NULL);
@@ -283,6 +369,16 @@ main(int argc, char **argv)
       for (;;)
         pause();
     }
+  if (argc == 3 && !strcmp(argv[1], "mapped"))
+    {
+      int in, out, extra, hidden;
+      char byte;
+      CHECK(sscanf(argv[2], "%d,%d,%d,%d", &in, &out, &extra, &hidden) == 4);
+      CHECK(fcntl(hidden, F_GETFD) < 0 && errno == EBADF);
+      CHECK(read(extra, &byte, 1) == 0 && write(out, "X", 1) == 1);
+      CHECK(read(in, &byte, 1) == 1 && byte == 'X');
+      return 0;
+    }
   if (argc == 3 && !strcmp(argv[1], "fd"))
     return fcntl(atoi(argv[2]), F_GETFD) < 0 && errno == EBADF ? 0 : 12;
   if (argc > 1 && !strcmp(argv[1], "wait"))
@@ -308,6 +404,17 @@ main(int argc, char **argv)
       return 0;
     }
 #endif
+  if (argc == 2 && !strcmp(argv[1], "ops"))
+    {
+      struct rlimit limit;
+      struct sigaction action;
+      CHECK(getpgrp() == getpid() && getsid(0) != getpid());
+      CHECK(umask(0) == 0077);
+      CHECK(getrlimit(RLIMIT_CORE, &limit) == 0 && !limit.rlim_cur && !limit.rlim_max);
+      CHECK(sigaction(SIGPIPE, NULL, &action) == 0 && action.sa_handler == SIG_DFL);
+      CHECK(getpriority(PRIO_PROCESS, 0) == 19);
+      return 0;
+    }
   alarm(45);
   CHECK(argc == 2 && realpath(argv[0], self));
   root = argv[1];
@@ -315,8 +422,10 @@ main(int argc, char **argv)
   CHECK(length > 0 && (size_t) length < sizeof fixture);
   fd = open(fixture, O_WRONLY | O_CREAT | O_EXCL, 0600);
   CHECK(fd >= 0 && close(fd) == 0);
-  CHECK(visjail_abi_version() == 1);
+  CHECK(visjail_abi_version() == 2);
+  test_launch_ops();
   caps = visjail_capabilities();
+  CHECK(strstr(caps, "\"launch_ops\"") && strstr(caps, "\"pass_fds\""));
   CHECK(strstr(caps, "\"profile\":\"live-path\"") && strstr(caps, "\"unconfined\""));
 #if defined(__APPLE__)
   char mark[128], other[128];
@@ -331,6 +440,8 @@ main(int argc, char **argv)
   CHECK((strstr(caps, "\"signal_scope\"") != NULL) == visjail_signal_scoped());
 #endif
   refuses_unsupported();
+  pass_fds(0);
+  pass_fds(VISJAIL_CONFINED);
   descriptors(0);
   descriptors(VISJAIL_CONFINED);
   spawn(r, 0, "read", fixture);

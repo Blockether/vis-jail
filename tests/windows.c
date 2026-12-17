@@ -140,8 +140,17 @@ int wmain(int argc, wchar_t **argv) {
     char directory[CAP], source[CAP], input[CAP], guest[CAP], app[CAP], staged[CAP];
     int refused[4];
     CHECK(argc == 4);
-    CHECK(visjail_abi_version() == 1);
+    CHECK(visjail_abi_version() == 2);
+    const visjail_launch_op op = {VISJAIL_NICE, 0, 1, 0};
+    char message[128];
+    CHECK(visjail_spawn_v2("", 1, "", 1, NULL, NULL, 0, 0, 0, 0, 0, &op, 1, NULL, 0,
+                           refused, message, sizeof message) == -(int)ERROR_NOT_SUPPORTED);
+    CHECK(refused[0] == -1 && strstr(message, "unsupported"));
+    const visjail_fd map = {0, 3};
+    CHECK(visjail_spawn_v2("", 1, "", 1, NULL, NULL, 0, 0, 0, 0, 0, NULL, 0, &map, 1,
+                           refused, message, sizeof message) == -(int)ERROR_NOT_SUPPORTED);
     const char *caps = visjail_capabilities();
+    CHECK(!strstr(caps, "launch_ops") && !strstr(caps, "pass_fds"));
     CHECK(strstr(caps, "\"platform\":\"windows\"") && strstr(caps, "\"profile\":\"copy-in\"") &&
           strstr(caps, "\"network_off\"") && !strstr(caps, "\"proxy_port\""));
     utf8(argv[1], directory);

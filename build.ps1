@@ -26,7 +26,7 @@ $out = (Resolve-Path -LiteralPath $OutputDirectory).Path
 $stage = Join-Path ([System.IO.Path]::GetTempPath()) ('windows-jail-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $stage
 $exports = @(
-    'abi_version', 'capabilities', 'spawn', 'read', 'write', 'close', 'poll', 'wait', 'kill',
+    'abi_version', 'capabilities', 'spawn', 'spawn_v2', 'read', 'write', 'close', 'poll', 'wait', 'kill',
     'windows_create', 'windows_stage', 'windows_seal', 'windows_grant', 'windows_destroy', 'windows_pid'
 ) | ForEach-Object { "/EXPORT:visjail_$_" }
 try {

@@ -71,7 +71,7 @@ archives and their licenses. The source tree contains the
 
 Before you use the library, call [`visjail_abi_version()`][header]. Refuse to
 use the library if it reports an ABI version that the host does not support.
-This release reports ABI 1. Call `visjail_capabilities()` to get a
+This release reports ABI 2 and keeps the ABI 1 entry points. Call `visjail_capabilities()` to get a
 NUL-terminated UTF-8 JSON string. The library owns the string. Do not free or
 modify it.
 
@@ -85,6 +85,21 @@ meets every requirement of the host policy.
 | `darwin` | `live-path` | `seatbelt_profile`, `owner_mark`, `unconfined` |
 | `linux` | `live-path` | `bubblewrap_argv`, `proxy_port`, `inbound_port`, `unconfined`. Also `landlock_profile` with Landlock ABI 3 or later, and `signal_scope` and `abstract_unix_scope` with ABI 6 or later. |
 | `windows` | `copy-in` | `staged_app`, `private_work`, `private_tmp`, `host_grant`, `network_off` |
+
+Unix also reports `launch_ops` and `pass_fds`. `visjail_spawn_v2` takes two
+arrays before the result buffer. Use NULL and zero for each empty array.
+Windows returns `ERROR_NOT_SUPPORTED` for either extension.
+
+- Up to 64 launch operations run in the child before confinement and exec.
+  `VISJAIL_SETPGID` runs `setpgid(0, 0)` instead of `setsid()` and excludes
+  PTYs. `VISJAIL_UMASK` takes a mode from 0 to 0777. `VISJAIL_NICE` adds
+  1 to 19. `VISJAIL_RESET_SIGNAL` restores the default action of a native
+  signal except SIGKILL and SIGSTOP. `VISJAIL_SETRLIMIT` takes a native
+  RLIMIT_CORE, CPU, FSIZE, NOFILE or AS and nonnegative soft and hard limits.
+  The hard limit cannot increase. Limits also affect jail setup and helpers.
+  Set unused fields to zero. Unknown operations fail the spawn.
+- Up to 64 descriptor maps copy an open source (0 or higher) to a unique
+  child descriptor (3 or higher). Only pass descriptors the guest may use.
 
 Refuse a request if the provider cannot enforce a required field. Windows
 `copy-in` stages files. With `host_grant`, it can also give the child one or

@@ -435,9 +435,12 @@ run_inside(char **argv, int argc, int control, int proxy_port, int inbound_port)
     }
   if (payload == 0)
     {
-      close_except(-1, -1);
+      close(control);
+      if (outbound >= 0) close(outbound);
       _exit(vis_bwrap_main(argc, argv));
     }
+  /* The relay must not hold copies of the payload's descriptors. */
+  close_except(control, outbound);
   while (!payload_done)
     {
       struct pollfd descriptors[2];
@@ -570,10 +573,7 @@ visjail_linux_bridge_run(char **argv, int argc, int proxy_port, int inbound_port
   int inbound_listener = -1;
   pid_t inside;
   if (proxy_port <= 0 && inbound_port <= 0)
-    {
-      close_except(-1, -1);
-      return vis_bwrap_main(argc, argv);
-    }
+    return vis_bwrap_main(argc, argv);
   if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, control) != 0)
     {
       bridge_error("control socket");
@@ -599,7 +599,7 @@ visjail_linux_bridge_run(char **argv, int argc, int proxy_port, int inbound_port
     {
       close(control[0]);
       if (inbound_listener >= 0) close(inbound_listener);
-      close_except(control[1], -1);
+      /* visjail_spawn already closed everything except mapped descriptors. */
       _exit(run_inside(argv, argc, control[1], proxy_port, inbound_port));
     }
   close(control[1]);

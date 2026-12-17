@@ -3,6 +3,7 @@
     visjail_abi_version;
     visjail_capabilities;
     visjail_spawn;
+    visjail_spawn_v2;
     visjail_read;
     visjail_write;
     visjail_close;

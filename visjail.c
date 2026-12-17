@@ -14,6 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #if defined(__linux__)
 #include "network_bridge.h"
 #include "landlock_jail.h"
@@ -181,12 +183,50 @@ close_pair(int pair[2])
   pair[0] = pair[1] = -1;
 }
 
+static int
+is_target(int fd, const visjail_fd *maps, int count)
+{
+  for (int i = 0; i < count; i++)
+    if (maps[i].target_fd == fd)
+      return 1;
+  return 0;
+}
+
+/* Save sources outside the destination set before replacing stdio. This also
+   handles cycles and makes dup2 clear CLOEXEC even for identity mappings. */
+static int
+save_fd(int source, const visjail_fd *maps, int count)
+{
+  int low = 3;
+  for (;;)
+    {
+      int fd = fcntl(source, F_DUPFD_CLOEXEC, low);
+      if (fd < 0 || !is_target(fd, maps, count))
+        return fd;
+      close(fd);
+      low = fd + 1;
+    }
+}
+
 static void
-close_from_three(int keep)
+close_from_three(int keep, const visjail_fd *maps, int map_count)
 {
 #if defined(__linux__) && defined(__NR_close_range)
-  if (keep < 0 && syscall(__NR_close_range, 3U, ~0U, 0U) == 0)
-    return;
+  for (unsigned first = 3;;)
+    {
+      unsigned next = (unsigned) keep >= first ? (unsigned) keep : UINT_MAX;
+      for (int i = 0; i < map_count; i++)
+        {
+          unsigned target = (unsigned) maps[i].target_fd;
+          if (target >= first && target < next)
+            next = target;
+        }
+      if (first < next && syscall(__NR_close_range, first, next == UINT_MAX ? next : next - 1, 0U) != 0)
+        break;
+      if (next == UINT_MAX)
+        return;
+      first = next + 1;
+    }
 #endif
 #if defined(__APPLE__)
   /* Close only the open descriptors. A host can raise RLIMIT_NOFILE to about
@@ -200,19 +240,17 @@ close_from_three(int keep)
       {
         int count = size / (int) PROC_PIDLISTFD_SIZE;
         for (int i = 0; i < count; i++)
-          if (fds[i].proc_fd >= 3 && fds[i].proc_fd != keep)
+          if (fds[i].proc_fd >= 3 && fds[i].proc_fd != keep &&
+              !is_target(fds[i].proc_fd, maps, map_count))
             close(fds[i].proc_fd);
         return;
       }
   }
 #endif
   {
-    long max_fd = sysconf(_SC_OPEN_MAX);
-    int fd;
-    if (max_fd < 0 || max_fd > 1048576)
-      max_fd = 1048576;
-    for (fd = 3; fd < max_fd; fd++)
-      if (fd != keep)
+    /* An inherited descriptor can exceed today's soft limit. */
+    for (int fd = 3; fd < 1048576; fd++)
+      if (fd != keep && !is_target(fd, maps, map_count))
         close(fd);
   }
 }
@@ -251,6 +289,15 @@ child_fail(const char *message)
 }
 
 static void
+child_setup_failed(int fd)
+{
+  int saved = errno;
+  ssize_t sent;
+  do sent = write(fd, &saved, sizeof saved); while (sent < 0 && errno == EINTR);
+  _exit(125);
+}
+
+static void
 child_ready(int fd)
 {
   char ready_byte = 1;
@@ -277,6 +324,66 @@ decode_status(int status)
   return 255;
 }
 
+static int
+valid_op(const visjail_launch_op *op)
+{
+  switch (op->kind)
+    {
+    case VISJAIL_SETPGID:
+      return !op->target && !op->value && !op->hard;
+    case VISJAIL_UMASK:
+      return !op->target && op->value >= 0 && op->value <= 0777 && !op->hard;
+    case VISJAIL_SETRLIMIT:
+      return (op->target == RLIMIT_CORE || op->target == RLIMIT_CPU ||
+              op->target == RLIMIT_FSIZE || op->target == RLIMIT_NOFILE ||
+              op->target == RLIMIT_AS) && op->value >= 0 && op->value <= op->hard &&
+             (int64_t) (rlim_t) op->hard == op->hard;
+    case VISJAIL_RESET_SIGNAL:
+      return op->target > 0 && op->target < NSIG && op->target != SIGKILL &&
+             op->target != SIGSTOP && !op->value && !op->hard;
+    case VISJAIL_NICE:
+      return !op->target && op->value > 0 && op->value <= 19 && !op->hard;
+    default:
+      return 0;
+    }
+}
+
+static int
+apply_op(const visjail_launch_op *op)
+{
+  struct sigaction action = {0};
+  struct rlimit current;
+  switch (op->kind)
+    {
+    case VISJAIL_SETPGID:
+      return 0; /* Already established in place of setsid. */
+    case VISJAIL_UMASK:
+      umask((mode_t) op->value);
+      return 0;
+    case VISJAIL_SETRLIMIT:
+      if (getrlimit(op->target, &current) < 0)
+        return -1;
+      if ((rlim_t) op->hard > current.rlim_max)
+        {
+          errno = EPERM;
+          return -1;
+        }
+      current.rlim_cur = (rlim_t) op->value;
+      current.rlim_max = (rlim_t) op->hard;
+      return setrlimit(op->target, &current);
+    case VISJAIL_RESET_SIGNAL:
+      action.sa_handler = SIG_DFL;
+      sigemptyset(&action.sa_mask);
+      return sigaction(op->target, &action, NULL);
+    case VISJAIL_NICE:
+      errno = 0;
+      return nice((int) op->value) == -1 && errno ? -1 : 0;
+    default:
+      errno = EINVAL;
+      return -1;
+    }
+}
+
 int
 visjail_spawn(const char *argv_blob, int argv_len,
               const char *env_blob, int env_len,
@@ -286,6 +393,17 @@ visjail_spawn(const char *argv_blob, int argv_len,
               int result[VISJAIL_RESULT_COUNT],
               char *error, int error_cap)
 {
+  return visjail_spawn_v2(argv_blob, argv_len, env_blob, env_len, cwd, profile,
+                          flags, rows, cols, proxy_port, inbound_port,
+                          NULL, 0, NULL, 0, result, error, error_cap);
+}
+
+int visjail_spawn_v2(const char *argv_blob, int argv_len, const char *env_blob, int env_len,
+    const char *cwd, const char *profile, int flags, int rows, int cols,
+    int proxy_port, int inbound_port, const visjail_launch_op *ops, int op_count,
+    const visjail_fd *fds, int fd_count, int result[VISJAIL_RESULT_COUNT], char *error, int error_cap)
+{
+  int new_group = 0;
   char **argv = NULL;
   char **env = NULL;
   int argc = 0;
@@ -313,6 +431,24 @@ visjail_spawn(const char *argv_blob, int argv_len,
     return answer_error(error, error_cap, "result buffer is required");
   for (int i = 0; i < VISJAIL_RESULT_COUNT; i++)
     result[i] = -1;
+  if (op_count < 0 || op_count > VISJAIL_MAX_OPS || (op_count && !ops))
+    return answer_error(error, error_cap, "invalid launch operation array");
+  for (int i = 0; i < op_count; i++)
+    {
+      if (!valid_op(&ops[i]))
+        return answer_error(error, error_cap, "invalid launch operation %d", i);
+      if (ops[i].kind == VISJAIL_SETPGID)
+        new_group = 1;
+    }
+  if (new_group && use_pty)
+    return answer_error(error, error_cap, "setpgid conflicts with PTY session");
+  if (fd_count < 0 || fd_count > VISJAIL_MAX_FDS || (fd_count && !fds))
+    return answer_error(error, error_cap, "invalid descriptor array");
+  /* Validate before creating pipes: a closed source must not alias one. */
+  for (int i = 0; i < fd_count; i++)
+    if (fds[i].target_fd < 3 || is_target(fds[i].target_fd, fds, i) ||
+        fcntl(fds[i].source_fd, F_GETFD) < 0)
+      return answer_error(error, error_cap, "invalid descriptor mapping %d", i);
   if (flags & ~(VISJAIL_PTY | VISJAIL_MERGE_STDERR | VISJAIL_CONFINED))
     return answer_error(error, error_cap, "unsupported spawn flags");
   if (proxy_port < 0 || proxy_port > 65535 || inbound_port < 0 || inbound_port > 65535)
@@ -369,12 +505,23 @@ visjail_spawn(const char *argv_blob, int argv_len,
     goto system_error;
   if (pid == 0)
     {
+      int saved_fds[VISJAIL_MAX_FDS];
       close(ready[0]);
       default_caught_signals();
-      if (setsid() < 0)
-        child_fail("setsid");
-      /* The parent must not expose a pid before group-directed signals work. */
-      if (!mark_before_ready)
+      if (is_target(ready[1], fds, fd_count))
+        {
+          int copy = save_fd(ready[1], fds, fd_count);
+          if (copy < 0)
+            child_setup_failed(ready[1]);
+          close(ready[1]);
+          ready[1] = copy;
+        }
+      for (int i = 0; i < fd_count; i++)
+        if ((saved_fds[i] = save_fd(fds[i].source_fd, fds, fd_count)) < 0)
+          child_setup_failed(ready[1]);
+      if ((new_group ? setpgid(0, 0) : setsid()) < 0)
+        child_fail(new_group ? "setpgid" : "setsid");
+      if (!mark_before_ready && !op_count && !fd_count)
         child_ready(ready[1]);
       if (use_pty)
         {
@@ -392,17 +539,24 @@ visjail_spawn(const char *argv_blob, int argv_len,
               dup2(merge_error ? output[1] : errors[1], STDERR_FILENO) < 0)
             child_fail("dup2 pipe");
         }
+      for (int i = 0; i < fd_count; i++)
+        if (dup2(saved_fds[i], fds[i].target_fd) < 0)
+          child_setup_failed(ready[1]);
+      close_from_three(ready[1], fds, fd_count);
+      for (int i = 0; i < op_count; i++)
+        if (apply_op(&ops[i]) < 0)
+          child_setup_failed(ready[1]);
+      if (!mark_before_ready && (op_count || fd_count))
+        child_ready(ready[1]);
       install_environment(env);
       if (cwd != NULL && cwd[0] != '\0' && chdir(cwd) != 0)
         child_fail("chdir");
       if (!confined)
         {
-          close_from_three(-1);
           execvp(argv[0], argv);
           child_fail("execvp");
         }
 #if defined(__APPLE__)
-      close_from_three(ready[1]);
       {
         char *sandbox_error = NULL;
         if (profile == NULL || profile[0] == '\0')
@@ -429,14 +583,8 @@ visjail_spawn(const char *argv_blob, int argv_len,
 #else
       if (landlock)
         {
-          close_from_three(ready[1]);
           if (visjail_landlock_enter(profile, landlock_abi) < 0)
-            {
-              int saved = errno;
-              ssize_t sent;
-              do sent = write(ready[1], &saved, sizeof saved); while (sent < 0 && errno == EINTR);
-              _exit(125);
-            }
+            child_setup_failed(ready[1]);
           child_ready(ready[1]);
           execve(argv[0], argv, env);
           child_fail("execve");
@@ -453,7 +601,7 @@ visjail_spawn(const char *argv_blob, int argv_len,
   do received = read(ready[0], &ready_value, sizeof ready_value);
   while (received < 0 && errno == EINTR);
 #if defined(__linux__)
-  if (mark_before_ready && received != 1)
+  if (!op_count && !fd_count && mark_before_ready && received != 1)
     {
       int saved = received == sizeof ready_value ? ready_value : (received < 0 ? errno : EIO);
       kill(-pid, SIGKILL);
@@ -470,9 +618,9 @@ visjail_spawn(const char *argv_blob, int argv_len,
       return answer_error(error, error_cap, "Cannot enter Linux Landlock and seccomp jail: %s", strerror(saved));
     }
 #endif
-  if (received < 0)
+  if (received < 0 || ((op_count || fd_count) && received != 1))
     {
-      int saved = errno;
+      int saved = received == sizeof ready_value ? ready_value : (received < 0 ? errno : EIO);
       kill(-pid, SIGKILL);
       kill(pid, SIGKILL);
       while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}

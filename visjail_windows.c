@@ -1318,6 +1318,21 @@ static wchar_t *environment_block(wchar_t **items, int count) {
     return block;
 }
 
+int visjail_spawn_v2(const char *argv_blob, int argv_len, const char *env_blob, int env_len,
+    const char *cwd, const char *profile, int flags, int rows, int cols,
+    int proxy_port, int inbound_port, const visjail_launch_op *ops, int op_count,
+    const visjail_fd *fds, int fd_count, int result[VISJAIL_RESULT_COUNT], char *error, int error_cap) {
+    if (op_count || fd_count || ops || fds) {
+        if (result) {
+            for (int i = 0; i < VISJAIL_RESULT_COUNT; ++i) result[i] = -1;
+        }
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return failure(error, error_cap, "launch operations and descriptor maps unsupported on Windows");
+    }
+    return visjail_spawn(argv_blob, argv_len, env_blob, env_len, cwd, profile, flags, rows, cols,
+                         proxy_port, inbound_port, result, error, error_cap);
+}
+
 int visjail_spawn(const char *argv_blob, int argv_len, const char *env_blob, int env_len,
     const char *cwd, const char *profile, int flags, int rows, int cols,
     int proxy_port, int inbound_port, int result[VISJAIL_RESULT_COUNT], char *error, int error_cap) {

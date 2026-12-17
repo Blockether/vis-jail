@@ -2,12 +2,13 @@
 #define VISJAIL_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #define VISJAIL_PTY 1
 #define VISJAIL_MERGE_STDERR 2
 #define VISJAIL_CONFINED 4
 #define VISJAIL_RESULT_COUNT 4
-#define VISJAIL_ABI_VERSION 1
+#define VISJAIL_ABI_VERSION 2
 
 int visjail_abi_version(void);
 /* NUL-terminated UTF-8 JSON. Owned by the library; do not free or modify it. */
@@ -30,7 +31,8 @@ const char *visjail_capabilities(void);
  * Each remaining line is `r`, `rx`, `rw`, or `rwx`, a colon,
  * and an existing canonical absolute path without a newline. No ports are supported.
  * Landlock needs ABI 3 or later and closes every inherited FD except the three
- * standard streams. Outside program profiles, the child cannot leave its process group.
+ * standard streams and explicit ABI 2 mappings. Outside program profiles,
+ * the child cannot leave its process group.
  * proxy_port and inbound_port create a private Linux network namespace whose only
  * host crossings are those two loopback endpoints. The policy compiler omits its
  * own network-namespace flag whenever this bridge owns the namespace. Result
@@ -52,6 +54,29 @@ int visjail_spawn(const char *argv_blob, int argv_len,
                                int proxy_port, int inbound_port,
                               int result[VISJAIL_RESULT_COUNT],
                               char *error, int error_cap);
+/* ABI 2. Unused fields must be zero. target is the native resource or signal.
+ * value is the mask, soft limit or positive nice increment. */
+#define VISJAIL_SETPGID 1
+#define VISJAIL_UMASK 2
+#define VISJAIL_SETRLIMIT 3
+#define VISJAIL_RESET_SIGNAL 4
+#define VISJAIL_NICE 5
+#define VISJAIL_MAX_OPS 64
+#define VISJAIL_MAX_FDS 64
+
+typedef struct {
+    int kind, target;
+    int64_t value, hard;
+} visjail_launch_op;
+
+typedef struct {
+    int source_fd, target_fd;
+} visjail_fd;
+
+int visjail_spawn_v2(const char *argv_blob, int argv_len, const char *env_blob, int env_len,
+    const char *cwd, const char *profile, int flags, int rows, int cols,
+    int proxy_port, int inbound_port, const visjail_launch_op *ops, int op_count,
+    const visjail_fd *fds, int fd_count, int result[VISJAIL_RESULT_COUNT], char *error, int error_cap);
 int visjail_read(int fd, void *buffer, int length);
 int visjail_write(int fd, const void *buffer, int length);
 int visjail_close(int fd);

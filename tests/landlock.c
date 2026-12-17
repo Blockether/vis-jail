@@ -216,6 +216,11 @@ main(int argc, char **argv)
     }
   if (argc <= 2)
     {
+      if (argc == 1)
+        {
+          char byte;
+          CHECK(read(42, &byte, 1) == 0 && close(42) == 0);
+        }
       int shell = argc == 2 && !strncmp(argv[1], "shell", 5);
       child(argc == 2, argc == 2 && (!strcmp(argv[1], "online") ||
                                     !strcmp(argv[1], "shell-open")), shell);
@@ -239,12 +244,16 @@ main(int argc, char **argv)
   CHECK(realpath("/dev/shm", shm));
   CHECK(snprintf(profile, sizeof profile, "landlock:off\nrx:/usr/lib\nrx:%s\n"
                  "rx:%s\nrx:%s\nrw:%s\n", lib, self, artifact, argv[1]) < (int) sizeof profile);
-  if (visjail_spawn(blob, (int) strlen(blob) + 1, "", 1, argv[1], profile,
-                    VISJAIL_CONFINED, 0, 0, 0, 0, r, error, sizeof error) < 0)
+  visjail_fd inherited = {open("/dev/null", O_RDONLY | O_CLOEXEC), 42};
+  CHECK(inherited.source_fd >= 3);
+  if (visjail_spawn_v2(blob, (int) strlen(blob) + 1, "", 1, argv[1], profile,
+                       VISJAIL_CONFINED, 0, 0, 0, 0, NULL, 0, &inherited, 1,
+                       r, error, sizeof error) < 0)
     {
       fprintf(stderr, "%s\n", error);
       return 1;
     }
+  CHECK(close(inherited.source_fd) == 0);
   CHECK(visjail_close(r[1]) == 0);
   char byte;
   CHECK(visjail_poll(r[2], 5000) == 1);
