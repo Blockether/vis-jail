@@ -86,9 +86,26 @@ meets every requirement of the host policy.
 | `linux` | `live-path` | `bubblewrap_argv`, `proxy_port`, `inbound_port`, `unconfined`. Also `landlock_profile` with Landlock ABI 3 or later, and `signal_scope` and `abstract_unix_scope` with ABI 6 or later. |
 | `windows` | `copy-in` | `staged_app`, `private_work`, `private_tmp`, `host_grant`, `network_off` |
 
-Unix also reports `launch_ops` and `pass_fds`. `visjail_spawn_v2` takes two
+Every platform also reports `launch_ops` and `pass_fds`. `visjail_spawn_v2` takes two
 arrays before the result buffer. Use NULL and zero for each empty array.
-Windows returns `ERROR_NOT_SUPPORTED` for either extension.
+Windows enforces a subset:
+
+| Operation | Unix | Windows |
+| --- | --- | --- |
+| `VISJAIL_SETPGID` | `setpgid(0, 0)` | `CREATE_NEW_PROCESS_GROUP`; no PTY |
+| `VISJAIL_NICE` | adds 1 to 19 | sum 1-9: below-normal priority; 10-19: idle priority |
+| `VISJAIL_SETRLIMIT` AS | native limit | commit limit per process of the launch job |
+| `VISJAIL_SETRLIMIT` DATA | refused | same commit limit as AS; the lowest wins |
+| `VISJAIL_SETRLIMIT` CPU | native limit | user time per process of the launch job |
+| `VISJAIL_SETRLIMIT` NPROC | refused | live processes in the launch job |
+| `VISJAIL_SETRLIMIT` CORE, FSIZE, NOFILE | native limit | `ERROR_NOT_SUPPORTED` |
+| `VISJAIL_UMASK`, `VISJAIL_RESET_SIGNAL` | native call | `ERROR_NOT_SUPPORTED` |
+| descriptor map | copy source to target 3 or higher | open inheritable HANDLE value; target equals source |
+
+Windows takes the `VISJAIL_RLIMIT_*` targets from the header, numbered as on
+Linux. Windows limits need a value of 1 or more. A child keeps the value of an
+inherited handle, so a map with a different target fails with
+`ERROR_INVALID_PARAMETER`. Only the listed handles are inherited.
 
 - Up to 64 launch operations run in the child before confinement and exec.
   `VISJAIL_SETPGID` runs `setpgid(0, 0)` instead of `setsid()` and excludes

@@ -63,6 +63,17 @@ int visjail_spawn(const char *argv_blob, int argv_len,
 #define VISJAIL_NICE 5
 #define VISJAIL_MAX_OPS 64
 #define VISJAIL_MAX_FDS 64
+#if defined(_WIN32)
+/* Windows VISJAIL_SETRLIMIT targets, numbered as on Linux. The job of the launch
+ * enforces AS and DATA as one commit limit and CPU as user time per process; NPROC
+ * caps the live processes of that job. Other targets, UMASK and RESET_SIGNAL fail.
+ * NICE 1-9 is below-normal priority, 10-19 idle. SETPGID is a new process group.
+ * A handle map passes an open inheritable HANDLE value; target equals source. */
+#define VISJAIL_RLIMIT_CPU 0
+#define VISJAIL_RLIMIT_DATA 2
+#define VISJAIL_RLIMIT_NPROC 6
+#define VISJAIL_RLIMIT_AS 9
+#endif
 
 typedef struct {
     int kind, target;

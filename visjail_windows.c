@@ -1318,24 +1318,156 @@ static wchar_t *environment_block(wchar_t **items, int count) {
     return block;
 }
 
+/* ABI 2 launch extensions that Windows enforces. The job of the launch carries
+ * the limits; the creation flags carry the process group and priority class. */
+typedef struct Launch {
+    DWORD creation, limit_flags, active;
+    SIZE_T memory;
+    LONGLONG user_time;
+    HANDLE handles[VISJAIL_MAX_FDS];
+    int handle_count;
+} Launch;
+
+static int refuse(char *error, int error_cap, DWORD code, const char *format, int index) {
+    char text[160];
+    _snprintf_s(text, sizeof(text), _TRUNCATE, format, index);
+    SetLastError(code);
+    return failure(error, error_cap, text);
+}
+
+static int launch_plan(const visjail_launch_op *ops, int op_count, const visjail_fd *fds, int fd_count,
+    int pty, Launch *plan, char *error, int error_cap) {
+    int nice = 0;
+    ZeroMemory(plan, sizeof(*plan));
+    if (op_count < 0 || op_count > VISJAIL_MAX_OPS || (op_count && !ops))
+        return refuse(error, error_cap, ERROR_INVALID_PARAMETER, "Invalid launch operation array", 0);
+    for (int i = 0; i < op_count; i++) {
+        const visjail_launch_op *op = &ops[i];
+        switch (op->kind) {
+        case VISJAIL_SETPGID:
+            if (op->target || op->value || op->hard)
+                return refuse(error, error_cap, ERROR_INVALID_PARAMETER, "Invalid launch operation %d", i);
+            if (pty)
+                return refuse(error, error_cap, ERROR_INVALID_PARAMETER,
+                    "Launch operation %d: setpgid conflicts with PTY session", i);
+            plan->creation |= CREATE_NEW_PROCESS_GROUP;
+            break;
+        case VISJAIL_NICE:
+            if (op->target || op->value <= 0 || op->value > 19 || op->hard)
+                return refuse(error, error_cap, ERROR_INVALID_PARAMETER, "Invalid launch operation %d", i);
+            nice = nice + (int)op->value > 19 ? 19 : nice + (int)op->value;
+            break;
+        case VISJAIL_SETRLIMIT:
+            if (op->value < 0 || op->value > op->hard)
+                return refuse(error, error_cap, ERROR_INVALID_PARAMETER, "Invalid launch operation %d", i);
+            switch (op->target) {
+            case VISJAIL_RLIMIT_AS:
+            case VISJAIL_RLIMIT_DATA:
+                if (op->value < 1 || (uint64_t)op->value > (uint64_t)SIZE_MAX)
+                    return refuse(error, error_cap, ERROR_INVALID_PARAMETER,
+                        "Launch operation %d: memory limit out of range", i);
+                if (!(plan->limit_flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY) || (SIZE_T)op->value < plan->memory)
+                    plan->memory = (SIZE_T)op->value;
+                plan->limit_flags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+                break;
+            case VISJAIL_RLIMIT_CPU:
+                /* Seconds of user time; the job counts 100-nanosecond units. */
+                if (op->value < 1 || op->value > LLONG_MAX / 10000000)
+                    return refuse(error, error_cap, ERROR_INVALID_PARAMETER,
+                        "Launch operation %d: CPU limit out of range", i);
+                if (!(plan->limit_flags & JOB_OBJECT_LIMIT_PROCESS_TIME) || op->value * 10000000 < plan->user_time)
+                    plan->user_time = op->value * 10000000;
+                plan->limit_flags |= JOB_OBJECT_LIMIT_PROCESS_TIME;
+                break;
+            case VISJAIL_RLIMIT_NPROC:
+                if (op->value < 1 || op->value > MAXDWORD)
+                    return refuse(error, error_cap, ERROR_INVALID_PARAMETER,
+                        "Launch operation %d: process limit out of range", i);
+                if (!(plan->limit_flags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS) || (DWORD)op->value < plan->active)
+                    plan->active = (DWORD)op->value;
+                plan->limit_flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+                break;
+            default:
+                return refuse(error, error_cap, ERROR_NOT_SUPPORTED,
+                    "Launch operation %d: resource limit unsupported on Windows", i);
+            }
+            break;
+        case VISJAIL_UMASK:
+            return refuse(error, error_cap, ERROR_NOT_SUPPORTED, "Launch operation %d: umask unsupported on Windows", i);
+        case VISJAIL_RESET_SIGNAL:
+            return refuse(error, error_cap, ERROR_NOT_SUPPORTED,
+                "Launch operation %d: signal reset unsupported on Windows", i);
+        default:
+            return refuse(error, error_cap, ERROR_INVALID_PARAMETER, "Unknown launch operation %d", i);
+        }
+    }
+    if (nice) plan->creation |= nice < 10 ? BELOW_NORMAL_PRIORITY_CLASS : IDLE_PRIORITY_CLASS;
+    if (fd_count < 0 || fd_count > VISJAIL_MAX_FDS || (fd_count && !fds))
+        return refuse(error, error_cap, ERROR_INVALID_PARAMETER, "Invalid handle array", 0);
+    for (int i = 0; i < fd_count; i++) {
+        HANDLE handle = (HANDLE)(INT_PTR)fds[i].source_fd;
+        DWORD handle_flags = 0;
+        /* An inherited handle keeps its value: the child sees the source value. */
+        if (fds[i].source_fd <= 0 || fds[i].target_fd != fds[i].source_fd)
+            return refuse(error, error_cap, ERROR_INVALID_PARAMETER,
+                "Handle map %d: target must equal a positive source handle value", i);
+        for (int j = 0; j < i; j++)
+            if (fds[j].source_fd == fds[i].source_fd)
+                return refuse(error, error_cap, ERROR_INVALID_PARAMETER, "Handle map %d repeats a handle", i);
+        if (!GetHandleInformation(handle, &handle_flags))
+            return refuse(error, error_cap, ERROR_INVALID_HANDLE, "Handle map %d: not an open handle", i);
+        if (!(handle_flags & HANDLE_FLAG_INHERIT))
+            return refuse(error, error_cap, ERROR_INVALID_PARAMETER, "Handle map %d: handle is not inheritable", i);
+        plan->handles[plan->handle_count++] = handle;
+    }
+    return 0;
+}
+
+static int limit_job(HANDLE job, const Launch *plan) {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+    if (!plan->limit_flags) return 1;
+    ZeroMemory(&limits, sizeof(limits));
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | plan->limit_flags;
+    limits.BasicLimitInformation.PerProcessUserTimeLimit.QuadPart = plan->user_time;
+    limits.BasicLimitInformation.ActiveProcessLimit = plan->active;
+    limits.ProcessMemoryLimit = plan->memory;
+    return SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+}
+
+static int spawn_process(const char *argv_blob, int argv_len, const char *env_blob, int env_len,
+    const char *cwd, const char *profile, int flags, int rows, int cols,
+    int proxy_port, int inbound_port, const Launch *plan, int result[VISJAIL_RESULT_COUNT],
+    char *error, int error_cap);
+
 int visjail_spawn_v2(const char *argv_blob, int argv_len, const char *env_blob, int env_len,
     const char *cwd, const char *profile, int flags, int rows, int cols,
     int proxy_port, int inbound_port, const visjail_launch_op *ops, int op_count,
     const visjail_fd *fds, int fd_count, int result[VISJAIL_RESULT_COUNT], char *error, int error_cap) {
-    if (op_count || fd_count || ops || fds) {
+    Launch plan;
+    int status = launch_plan(ops, op_count, fds, fd_count, !!(flags & VISJAIL_PTY), &plan, error, error_cap);
+    if (status) {
         if (result) {
             for (int i = 0; i < VISJAIL_RESULT_COUNT; ++i) result[i] = -1;
         }
-        SetLastError(ERROR_NOT_SUPPORTED);
-        return failure(error, error_cap, "launch operations and descriptor maps unsupported on Windows");
+        return status;
     }
-    return visjail_spawn(argv_blob, argv_len, env_blob, env_len, cwd, profile, flags, rows, cols,
-                         proxy_port, inbound_port, result, error, error_cap);
+    return spawn_process(argv_blob, argv_len, env_blob, env_len, cwd, profile, flags, rows, cols,
+                         proxy_port, inbound_port, &plan, result, error, error_cap);
 }
 
 int visjail_spawn(const char *argv_blob, int argv_len, const char *env_blob, int env_len,
     const char *cwd, const char *profile, int flags, int rows, int cols,
     int proxy_port, int inbound_port, int result[VISJAIL_RESULT_COUNT], char *error, int error_cap) {
+    Launch plan;
+    ZeroMemory(&plan, sizeof(plan));
+    return spawn_process(argv_blob, argv_len, env_blob, env_len, cwd, profile, flags, rows, cols,
+                         proxy_port, inbound_port, &plan, result, error, error_cap);
+}
+
+static int spawn_process(const char *argv_blob, int argv_len, const char *env_blob, int env_len,
+    const char *cwd, const char *profile, int flags, int rows, int cols,
+    int proxy_port, int inbound_port, const Launch *plan, int result[VISJAIL_RESULT_COUNT],
+    char *error, int error_cap) {
     Context *c = NULL;
     Process *p = NULL;
     Stream *input = NULL, *output = NULL, *errstream = NULL;
@@ -1349,7 +1481,7 @@ int visjail_spawn(const char *argv_blob, int argv_len, const char *env_blob, int
     long parsed;
     HANDLE host_in = NULL, host_out = NULL, host_err = NULL;
     HANDLE child_in = NULL, child_out = NULL, child_err = NULL;
-    HANDLE inherit[5], station_inherit = NULL, desktop_inherit = NULL;
+    HANDLE inherit[5 + VISJAIL_MAX_FDS], station_inherit = NULL, desktop_inherit = NULL;
     int inherit_count = 2;
     DWORD attribute_count = pty ? 4 : 3;
     SIZE_T attribute_size = 0;
@@ -1488,6 +1620,12 @@ int visjail_spawn(const char *argv_blob, int argv_len, const char *env_blob, int
         startup.StartupInfo.hStdInput = child_in; startup.StartupInfo.hStdOutput = child_out;
         startup.StartupInfo.hStdError = child_err ? child_err : child_out;
     }
+    operation = "Pass Windows handles to the process";
+    for (int i = 0; i < plan->handle_count; i++) {
+        int seen = 0;
+        for (int j = 0; j < inherit_count; j++) seen |= inherit[j] == plan->handles[i];
+        if (!seen) inherit[inherit_count++] = plan->handles[i];
+    }
     if (!UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             inherit, (SIZE_T)inherit_count * sizeof(HANDLE), NULL, NULL)) goto fail;
     operation = "Create Windows process job";
@@ -1495,10 +1633,12 @@ int visjail_spawn(const char *argv_blob, int argv_len, const char *env_blob, int
     if (!p) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); goto fail; }
     p->job = new_job();
     if (!p->job || !(p->id = allocate_id())) goto fail;
+    operation = "Set Windows process limits";
+    if (!limit_job(p->job, plan)) goto fail;
     operation = "Create confined Windows process";
     if (!CreateProcessW(args[0], line, NULL, NULL, TRUE,
         CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT |
-            (pty ? 0 : CREATE_NO_WINDOW), block, directory, &startup.StartupInfo, &info)) goto fail;
+            (pty ? 0 : CREATE_NO_WINDOW) | plan->creation, block, directory, &startup.StartupInfo, &info)) goto fail;
     operation = "Assign Windows process jobs";
     if (!AssignProcessToJobObject(c->job, info.hProcess) || !AssignProcessToJobObject(p->job, info.hProcess)) goto fail;
     operation = "Connect Windows process streams";

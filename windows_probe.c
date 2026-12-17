@@ -892,6 +892,38 @@ static void child_check(const wchar_t *mode, DWORD flags, int expect_failure) {
     }
 }
 
+/* A launch with nice 1-9, a 2-process limit, a commit limit and one passed handle. */
+static void launch_check(const wchar_t *handle_text, const wchar_t *memory_text) {
+    HANDLE handle = (HANDLE)(INT_PTR)_wcstoi64(handle_text, NULL, 10);
+    SIZE_T limit = (SIZE_T)_wcstoui64(memory_text, NULL, 10);
+    wchar_t executable[32768], command[32768];
+    PROCESS_INFORMATION started[2];
+    STARTUPINFOW startup;
+    DWORD written = 0;
+    int refused = 0;
+    void *block;
+    check(GetPriorityClass(GetCurrentProcess()) == BELOW_NORMAL_PRIORITY_CLASS, "nice maps to below-normal priority");
+    block = VirtualAlloc(NULL, limit, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    check(block == NULL, "job memory limit refuses a commit of the limit");
+    if (block) VirtualFree(block, 0, MEM_RELEASE);
+    check(GetModuleFileNameW(NULL, executable, 32768) > 0, "find guest executable");
+    swprintf_s(command, 32768, L"\"%ls\" sleep", executable);
+    /* A console host may count against the limit, so one of two children must fail. */
+    for (int i = 0; i < 2; i++) {
+        ZeroMemory(&startup, sizeof(startup)); ZeroMemory(&started[i], sizeof(started[i]));
+        startup.cb = sizeof(startup);
+        if (!CreateProcessW(executable, command, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &started[i])) refused++;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (!started[i].hProcess) continue;
+        TerminateProcess(started[i].hProcess, 99);
+        CloseHandle(started[i].hThread); CloseHandle(started[i].hProcess);
+    }
+    check(refused > 0, "job active process limit refuses a child");
+    check(WriteFile(handle, "HANDLE\n", 7, &written, NULL) && written == 7, "inherited handle keeps its value");
+    CloseHandle(handle);
+}
+
 static void stream_check(void) {
     char block[8192];
     size_t total = 0, count;
@@ -2096,6 +2128,12 @@ int wmain(int argc, wchar_t **argv) {
         child_check(L"sleep", CREATE_BREAKAWAY_FROM_JOB | CREATE_SUSPENDED, 1);
     } else if (wcscmp(argv[1], L"tree") == 0) child_check(L"sleep", 0, 0);
     else if (wcscmp(argv[1], L"sleep") == 0) Sleep(INFINITE);
+    else if (wcscmp(argv[1], L"launch") == 0 && argc == 4) launch_check(argv[2], argv[3]);
+    else if (wcscmp(argv[1], L"spin") == 0) {
+        volatile unsigned long long turns = 0;
+        ULONGLONG end = GetTickCount64() + 30000;
+        while (GetTickCount64() < end) turns++;
+    }
     else if (wcscmp(argv[1], L"pty-flood") == 0) {
         char block[8192];
         DWORD count;

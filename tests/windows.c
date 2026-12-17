@@ -68,6 +68,87 @@ static void spawn(int r[4], const char *const *args) {
     CHECK(visjail_close(r[1]) == 0);
 }
 
+static int refused_slots[4];
+static void wait_exit(int id, int expected);
+
+static int launch_refused(const visjail_launch_op *ops, int op_count, const visjail_fd *fds, int fd_count,
+    int flags, char *message, int message_cap) {
+    message[0] = '\0';
+    return visjail_spawn_v2("", 1, "", 1, NULL, NULL, flags, 0, 0, 0, 0, ops, op_count, fds, fd_count,
+                            refused_slots, message, message_cap);
+}
+
+static int refused_result(void) {
+    return refused_slots[0] == -1 && refused_slots[1] == -1 && refused_slots[2] == -1 && refused_slots[3] == -1;
+}
+
+static int spawn_v2(int r[4], const char *const *args, const visjail_launch_op *ops, int op_count,
+    const visjail_fd *fds, int fd_count) {
+    char blob[CAP * 4];
+    size_t used = 0;
+    for (; *args; args++) {
+        size_t length = strlen(*args) + 1;
+        CHECK(used + length <= sizeof(blob));
+        memcpy(blob + used, *args, length);
+        used += length;
+    }
+    return visjail_spawn_v2(blob, (int)used, "", 1, work, profile, VISJAIL_CONFINED, 0, 0, 0, 0,
+                            ops, op_count, fds, fd_count, r, error, sizeof(error));
+}
+
+/* Launch operations and a passed handle reach the confined guest. */
+static void launch(const char *guest) {
+    const int64_t memory = 256LL << 20;
+    const visjail_launch_op ops[] = {
+        {VISJAIL_SETPGID, 0, 0, 0}, {VISJAIL_NICE, 0, 4, 0}, {VISJAIL_NICE, 0, 3, 0},
+        {VISJAIL_SETRLIMIT, VISJAIL_RLIMIT_AS, memory, memory},
+        {VISJAIL_SETRLIMIT, VISJAIL_RLIMIT_DATA, memory * 2, memory * 4},
+        {VISJAIL_SETRLIMIT, VISJAIL_RLIMIT_CPU, 60, 60}, {VISJAIL_SETRLIMIT, VISJAIL_RLIMIT_NPROC, 2, 2}};
+    SECURITY_ATTRIBUTES inheritable = {sizeof(inheritable), NULL, TRUE};
+    HANDLE pipe_read = NULL, pipe_write = NULL, child;
+    char handle_text[32], memory_text[32], out[CAP], err[CAP], seen[64] = {0};
+    DWORD count = 0;
+    int r[4];
+    CHECK(CreatePipe(&pipe_read, &pipe_write, &inheritable, 0));
+    CHECK(SetHandleInformation(pipe_read, HANDLE_FLAG_INHERIT, 0));
+    visjail_fd map = {(int)(INT_PTR)pipe_write, (int)(INT_PTR)pipe_write};
+    CHECK(sprintf_s(handle_text, sizeof(handle_text), "%d", map.source_fd) > 0);
+    CHECK(sprintf_s(memory_text, sizeof(memory_text), "%lld", (long long)memory) > 0);
+    const char *args[] = {guest, "launch", handle_text, memory_text, NULL};
+    CHECK(spawn_v2(r, args, ops, (int)(sizeof(ops) / sizeof(ops[0])), &map, 1) == 0);
+    CHECK(CloseHandle(pipe_write));
+    child = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)visjail_windows_pid(r[0]));
+    CHECK(child != NULL && GetPriorityClass(child) == BELOW_NORMAL_PRIORITY_CLASS);
+    CHECK(CloseHandle(child));
+    CHECK(visjail_close(r[1]) == 0);
+    capture(r[2], out);
+    capture(r[3], err);
+    if (*err) fputs(err, stderr);
+    CHECK(strstr(out, "PASS") != NULL && !strstr(err, "FAIL"));
+    CHECK(ReadFile(pipe_read, seen, sizeof(seen) - 1, &count, NULL) && count == 7 && !memcmp(seen, "HANDLE\n", 7));
+    wait_exit(r[0], 0);
+    CHECK(visjail_close(r[2]) == 0 && visjail_close(r[3]) == 0);
+    CHECK(CloseHandle(pipe_read));
+}
+
+/* Nice 10-19 is idle priority, and the CPU limit ends a busy guest early. */
+static void cpu_limit(const char *guest) {
+    const visjail_launch_op ops[] = {{VISJAIL_NICE, 0, 12, 0}, {VISJAIL_SETRLIMIT, VISJAIL_RLIMIT_CPU, 1, 1}};
+    const char *args[] = {guest, "spin", NULL};
+    ULONGLONG deadline;
+    HANDLE child;
+    int r[4], status = 0, waited;
+    CHECK(spawn_v2(r, args, ops, 2, NULL, 0) == 0);
+    child = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)visjail_windows_pid(r[0]));
+    CHECK(child != NULL && GetPriorityClass(child) == IDLE_PRIORITY_CLASS);
+    CHECK(CloseHandle(child));
+    CHECK(visjail_close(r[1]) == 0);
+    deadline = GetTickCount64() + 20000;
+    while ((waited = visjail_wait(r[0], 1, &status)) == 0 && GetTickCount64() < deadline) Sleep(10);
+    CHECK(waited == 1 && status != 0);
+    CHECK(visjail_close(r[2]) == 0 && visjail_close(r[3]) == 0);
+}
+
 static void wait_exit(int id, int expected) {
     ULONGLONG deadline = GetTickCount64() + 10000;
     int status, waited;
@@ -141,16 +222,40 @@ int wmain(int argc, wchar_t **argv) {
     int refused[4];
     CHECK(argc == 4);
     CHECK(visjail_abi_version() == 2);
-    const visjail_launch_op op = {VISJAIL_NICE, 0, 1, 0};
-    char message[128];
-    CHECK(visjail_spawn_v2("", 1, "", 1, NULL, NULL, 0, 0, 0, 0, 0, &op, 1, NULL, 0,
-                           refused, message, sizeof message) == -(int)ERROR_NOT_SUPPORTED);
-    CHECK(refused[0] == -1 && strstr(message, "unsupported"));
-    const visjail_fd map = {0, 3};
-    CHECK(visjail_spawn_v2("", 1, "", 1, NULL, NULL, 0, 0, 0, 0, 0, NULL, 0, &map, 1,
-                           refused, message, sizeof message) == -(int)ERROR_NOT_SUPPORTED);
+    {
+        /* Operations Windows cannot enforce, and malformed maps, fail before launch. */
+        const visjail_launch_op umask_op = {VISJAIL_UMASK, 0, 022, 0};
+        const visjail_launch_op signal_op = {VISJAIL_RESET_SIGNAL, 2, 0, 0};
+        const visjail_launch_op core_op = {VISJAIL_SETRLIMIT, 4, 0, 0};
+        const visjail_launch_op nice_op = {VISJAIL_NICE, 0, 20, 0};
+        const visjail_launch_op group_op = {VISJAIL_SETPGID, 0, 0, 0};
+        SECURITY_ATTRIBUTES inheritable = {sizeof(inheritable), NULL, TRUE};
+        HANDLE pipe_read = NULL, pipe_write = NULL;
+        char message[160];
+        CHECK(launch_refused(&umask_op, 1, NULL, 0, 0, message, sizeof message) == -(int)ERROR_NOT_SUPPORTED);
+        CHECK(refused_result() && strstr(message, "umask"));
+        CHECK(launch_refused(&signal_op, 1, NULL, 0, 0, message, sizeof message) == -(int)ERROR_NOT_SUPPORTED);
+        CHECK(strstr(message, "signal"));
+        CHECK(launch_refused(&core_op, 1, NULL, 0, 0, message, sizeof message) == -(int)ERROR_NOT_SUPPORTED);
+        CHECK(strstr(message, "resource"));
+        CHECK(launch_refused(&nice_op, 1, NULL, 0, 0, message, sizeof message) == -(int)ERROR_INVALID_PARAMETER);
+        CHECK(launch_refused(&group_op, 1, NULL, 0, VISJAIL_PTY, message, sizeof message) ==
+              -(int)ERROR_INVALID_PARAMETER && strstr(message, "PTY"));
+        CHECK(CreatePipe(&pipe_read, &pipe_write, &inheritable, 0));
+        visjail_fd map = {(int)(INT_PTR)pipe_write, (int)(INT_PTR)pipe_write + 4};
+        CHECK(launch_refused(NULL, 0, &map, 1, 0, message, sizeof message) == -(int)ERROR_INVALID_PARAMETER);
+        CHECK(refused_result() && strstr(message, "equal"));
+        map.target_fd = map.source_fd = 0;
+        CHECK(launch_refused(NULL, 0, &map, 1, 0, message, sizeof message) == -(int)ERROR_INVALID_PARAMETER);
+        CHECK(SetHandleInformation(pipe_write, HANDLE_FLAG_INHERIT, 0));
+        map.target_fd = map.source_fd = (int)(INT_PTR)pipe_write;
+        CHECK(launch_refused(NULL, 0, &map, 1, 0, message, sizeof message) == -(int)ERROR_INVALID_PARAMETER);
+        CHECK(strstr(message, "inheritable"));
+        CHECK(CloseHandle(pipe_write) && CloseHandle(pipe_read));
+        CHECK(launch_refused(NULL, 0, &map, 1, 0, message, sizeof message) == -(int)ERROR_INVALID_HANDLE);
+    }
     const char *caps = visjail_capabilities();
-    CHECK(!strstr(caps, "launch_ops") && !strstr(caps, "pass_fds"));
+    CHECK(strstr(caps, "\"launch_ops\"") && strstr(caps, "\"pass_fds\""));
     CHECK(strstr(caps, "\"platform\":\"windows\"") && strstr(caps, "\"profile\":\"copy-in\"") &&
           strstr(caps, "\"network_off\"") && !strstr(caps, "\"proxy_port\""));
     utf8(argv[1], directory);
@@ -267,6 +372,8 @@ int wmain(int argc, wchar_t **argv) {
         probe(read_grant);
     }
     tree(guest);
+    launch(guest);
+    cpu_limit(guest);
     CHECK(visjail_windows_destroy(context) == 0);
     context = 0;
     released(granted); released(existing); released(readable); released(read_file); released(readable_exe);
