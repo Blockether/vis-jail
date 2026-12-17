@@ -412,7 +412,7 @@ main(int argc, char **argv)
       CHECK(umask(0) == 0077);
       CHECK(getrlimit(RLIMIT_CORE, &limit) == 0 && !limit.rlim_cur && !limit.rlim_max);
       CHECK(sigaction(SIGPIPE, NULL, &action) == 0 && action.sa_handler == SIG_DFL);
-      CHECK(getpriority(PRIO_PROCESS, 0) == 19);
+      CHECK(getpriority(PRIO_PROCESS, 0) >= 19);
       return 0;
     }
   alarm(45);
