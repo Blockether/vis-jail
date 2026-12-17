@@ -412,7 +412,13 @@ main(int argc, char **argv)
       CHECK(umask(0) == 0077);
       CHECK(getrlimit(RLIMIT_CORE, &limit) == 0 && !limit.rlim_cur && !limit.rlim_max);
       CHECK(sigaction(SIGPIPE, NULL, &action) == 0 && action.sa_handler == SIG_DFL);
-      CHECK(getpriority(PRIO_PROCESS, 0) >= 19);
+      errno = 0;
+      {
+        int prio = getpriority(PRIO_PROCESS, 0);
+        if (prio < 19)
+          fprintf(stderr, "ops child priority %d errno %d\n", prio, errno);
+        CHECK(prio >= 19);
+      }
       return 0;
     }
   alarm(45);

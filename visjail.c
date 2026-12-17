@@ -376,8 +376,18 @@ apply_op(const visjail_launch_op *op)
       sigemptyset(&action.sa_mask);
       return sigaction(op->target, &action, NULL);
     case VISJAIL_NICE:
-      errno = 0;
-      return nice((int) op->value) == -1 && errno ? -1 : 0;
+      {
+        int now, want;
+        errno = 0;
+        now = getpriority(PRIO_PROCESS, 0);
+        if (now == -1 && errno)
+          return -1;
+        /* Raise niceness by value, clamped to the weakest priority. */
+        want = now + (int) op->value > 19 ? 19 : now + (int) op->value;
+        if (want < now)
+          want = now;
+        return setpriority(PRIO_PROCESS, 0, want);
+      }
     default:
       errno = EINVAL;
       return -1;
