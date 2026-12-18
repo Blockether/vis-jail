@@ -15,14 +15,8 @@
 #include <wchar.h>
 #include <limits.h>
 #include "visjail.h"
+#include "windows_pump.h"
 #include "windows_ui.h"
-
-#ifndef PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY
-#define PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY 0x0002000f
-#endif
-#ifndef PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT
-#define PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT 1
-#endif
 
 /* The host serializes lifecycle operations. Blocking stream operations retain a
  * reference independently, so close can cancel IO without recycling a HANDLE. */
@@ -52,6 +46,10 @@ typedef struct Context {
     Grant *grants;
     HANDLE ui_process, ui_job;
     Pin *ui_pins;
+    /* Proxy relay: a host bridge socket file and a relay process in the container. */
+    int proxy_port, relay_port, bridge_open;
+    SOCKET bridge;
+    HANDLE bridge_thread;
     struct Context *next;
 } Context;
 typedef struct Stream {
@@ -349,14 +347,31 @@ static int close_ui_helper(Context *c, DWORD timeout) {
     return 1;
 }
 
-static int private_desktop(Context *c) {
+/* visjail-ui.exe beside this DLL. */
+static int helper_path(wchar_t *path, DWORD capacity) {
     static const wchar_t module_anchor = 0;
+    HMODULE module = NULL;
+    wchar_t *separator;
+    DWORD length;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            &module_anchor, &module)) return 0;
+    length = GetModuleFileNameW(module, path, capacity);
+    if (!length || length >= capacity || !local_path(path) || !(separator = wcsrchr(path, L'\\'))) {
+        SetLastError(ERROR_BAD_PATHNAME); return 0;
+    }
+    if ((size_t)(separator - path) + 1 + sizeof(L"visjail-ui.exe") / sizeof(wchar_t) > capacity) {
+        SetLastError(ERROR_FILENAME_EXCED_RANGE); return 0;
+    }
+    wcscpy_s(separator + 1, capacity - (size_t)(separator + 1 - path), L"visjail-ui.exe");
+    return 1;
+}
+
+static int private_desktop(Context *c) {
     const DWORD capacity = 32768;
     ULONGLONG deadline = GetTickCount64() + VISJAIL_UI_TIMEOUT;
-    HMODULE module = NULL;
-    wchar_t *path = NULL, *line = NULL, *separator;
+    wchar_t *path = NULL, *line = NULL;
     wchar_t station_name[256];
-    DWORD length, waited, code = 0, saved;
+    DWORD waited, code = 0, saved;
     HANDLE mapping = NULL, ready = NULL, ack = NULL, inherit[3], waits[2];
     HANDLE executable;
     VisjailUiTransfer *shared = NULL, reply;
@@ -369,17 +384,7 @@ static int private_desktop(Context *c) {
     path = calloc(capacity, sizeof(wchar_t));
     line = calloc(capacity + 128u, sizeof(wchar_t));
     if (!path || !line) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); goto done; }
-    if (!ui_profile_valid(c->profile) ||
-        !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            &module_anchor, &module)) goto done;
-    length = GetModuleFileNameW(module, path, capacity);
-    if (!length || length >= capacity || !local_path(path) || !(separator = wcsrchr(path, L'\\'))) {
-        SetLastError(ERROR_BAD_PATHNAME); goto done;
-    }
-    if ((size_t)(separator - path) + 1 + sizeof(L"visjail-ui.exe") / sizeof(wchar_t) > capacity) {
-        SetLastError(ERROR_FILENAME_EXCED_RANGE); goto done;
-    }
-    wcscpy_s(separator + 1, capacity - (size_t)(separator + 1 - path), L"visjail-ui.exe");
+    if (!ui_profile_valid(c->profile) || !helper_path(path, capacity)) goto done;
     if (!ancestors(path, &c->ui_pins)) goto done;
     executable = regular(path, GENERIC_READ, FILE_SHARE_READ, 0);
     if (executable == INVALID_HANDLE_VALUE || !pin_handle(&c->ui_pins, executable)) goto done;
@@ -1048,6 +1053,223 @@ static int pipe_pair(HANDLE *host, HANDLE *child, int host_reads) {
     *host = server; *child = client; return 1;
 }
 
+/* Winsock starts once per process. The host serializes calls under the lock. */
+static int sockets_ready(void) {
+    static int started;
+    WSADATA data;
+    int code;
+    if (started) return 1;
+    code = WSAStartup(MAKEWORD(2, 2), &data);
+    if (code) { SetLastError((DWORD)code); return 0; }
+    started = 1; return 1;
+}
+
+typedef struct Bridge { SOCKET listener; int port; } Bridge;
+
+/* Forward each connection on the bridge socket file to the gateway proxy. */
+static DWORD WINAPI bridge_accept(void *argument) {
+    Bridge bridge = *(Bridge *)argument;
+    free(argument);
+    for (;;) {
+        SOCKET guest = accept(bridge.listener, NULL, NULL), proxy;
+        struct sockaddr_in target;
+        if (guest == INVALID_SOCKET) return 0;
+        ZeroMemory(&target, sizeof(target));
+        target.sin_family = AF_INET;
+        target.sin_port = htons((u_short)bridge.port);
+        target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        proxy = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (proxy == INVALID_SOCKET || connect(proxy, (struct sockaddr *)&target, sizeof(target))) {
+            if (proxy != INVALID_SOCKET) closesocket(proxy);
+            closesocket(guest); continue;
+        }
+        visjail_pump_start(guest, proxy);
+    }
+}
+
+/* The relay dies with the context job. Closing the listener ends the accept thread. */
+static void stop_bridge(Context *c) {
+    if (c->bridge_open) { closesocket(c->bridge); c->bridge_open = 0; }
+    if (c->bridge_thread) {
+        WaitForSingleObject(c->bridge_thread, INFINITE);
+        CloseHandle(c->bridge_thread); c->bridge_thread = NULL;
+    }
+    c->proxy_port = c->relay_port = 0;
+}
+
+/* Run the relay in the container and read the loopback port it listens on. */
+static int launch_relay(Context *c, const wchar_t *relay_path, const wchar_t *socket_path, int *port) {
+    HANDLE host_out = NULL, child_out = NULL, station_inherit = NULL, desktop_inherit = NULL, inherit[3];
+    wchar_t *line = NULL, *tmp = NULL, *environment = NULL, system_root[MAX_PATH + 1];
+    STARTUPINFOEXW startup;
+    PROCESS_INFORMATION info;
+    SECURITY_CAPABILITIES capabilities;
+    OVERLAPPED overlapped;
+    SIZE_T attribute_size = 0;
+    ULONGLONG deadline = GetTickCount64() + VISJAIL_UI_TIMEOUT;
+    char text[16];
+    DWORD got = 0, available, read;
+    size_t length;
+    UINT root_length;
+    int ok = 0, attribute_ready = 0, value = 0;
+    ZeroMemory(&startup, sizeof(startup)); ZeroMemory(&info, sizeof(info));
+    ZeroMemory(&capabilities, sizeof(capabilities)); ZeroMemory(&overlapped, sizeof(overlapped));
+    root_length = GetSystemWindowsDirectoryW(system_root, MAX_PATH + 1);
+    if (!root_length || root_length > MAX_PATH) { SetLastError(ERROR_INSUFFICIENT_BUFFER); goto done; }
+    /* An AppContainer launch needs TEMP and LOCALAPPDATA, Winsock needs SystemRoot.
+     * The relay gets nothing else from the host. */
+    tmp = join(c->path, L"tmp");
+    if (!tmp) goto done;
+    length = 4 * wcslen(tmp) + wcslen(system_root) + 64;
+    environment = calloc(length, sizeof(wchar_t));
+    if (!environment) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); goto done; }
+    {
+        int used = _snwprintf_s(environment, length, _TRUNCATE, L"LOCALAPPDATA=%ls|SystemRoot=%ls|TEMP=%ls|TMP=%ls|",
+            tmp, system_root, tmp, tmp);
+        if (used < 0) { SetLastError(ERROR_INSUFFICIENT_BUFFER); goto done; }
+        for (int i = 0; i < used; i++) if (environment[i] == L'|') environment[i] = 0;
+    }
+    length = wcslen(relay_path) + wcslen(socket_path) + 16;
+    line = calloc(length, sizeof(wchar_t));
+    if (!line) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); goto done; }
+    _snwprintf_s(line, length, _TRUNCATE, L"\"%ls\" relay \"%ls\"", relay_path, socket_path);
+    if (!pipe_pair(&host_out, &child_out, 1)) goto done;
+    if (!DuplicateHandle(GetCurrentProcess(), c->station, GetCurrentProcess(), &station_inherit,
+            0, TRUE, DUPLICATE_SAME_ACCESS) ||
+        !DuplicateHandle(GetCurrentProcess(), c->desktop, GetCurrentProcess(), &desktop_inherit,
+            0, TRUE, DUPLICATE_SAME_ACCESS)) goto done;
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.lpDesktop = L"";
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdOutput = child_out;
+    InitializeProcThreadAttributeList(NULL, 2, 0, &attribute_size);
+    startup.lpAttributeList = malloc(attribute_size);
+    if (!startup.lpAttributeList) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); goto done; }
+    if (!InitializeProcThreadAttributeList(startup.lpAttributeList, 2, 0, &attribute_size)) goto done;
+    attribute_ready = 1;
+    capabilities.AppContainerSid = c->sid;
+    inherit[0] = station_inherit; inherit[1] = desktop_inherit; inherit[2] = child_out;
+    if (!UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+            &capabilities, sizeof(capabilities), NULL, NULL) ||
+        !UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            inherit, sizeof(inherit), NULL, NULL)) goto done;
+    if (!CreateProcessW(relay_path, line, NULL, NULL, TRUE,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+            environment, c->path, &startup.StartupInfo, &info)) goto done;
+    if (!AssignProcessToJobObject(c->job, info.hProcess)) {
+        TerminateProcess(info.hProcess, 1); goto done;
+    }
+    if (ResumeThread(info.hThread) == (DWORD)-1) goto done;
+    CloseHandle(child_out); child_out = NULL;
+    overlapped.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!overlapped.hEvent) goto done;
+    while (got < sizeof(text) - 1 && !memchr(text, '\n', got)) {
+        if (!PeekNamedPipe(host_out, NULL, 0, NULL, &available, NULL)) goto done;
+        if (!available) {
+            if (GetTickCount64() >= deadline) { SetLastError(ERROR_TIMEOUT); goto done; }
+            if (WaitForSingleObject(info.hProcess, 5) == WAIT_OBJECT_0) {
+                SetLastError(ERROR_PROCESS_ABORTED); goto done;
+            }
+            continue;
+        }
+        if (!ReadFile(host_out, text + got, 1, NULL, &overlapped) && GetLastError() != ERROR_IO_PENDING) goto done;
+        if (!GetOverlappedResult(host_out, &overlapped, &read, TRUE) || !read) goto done;
+        got += read;
+    }
+    for (DWORD i = 0; i < got && text[i] != '\n'; i++) {
+        if (text[i] < '0' || text[i] > '9' || value > 6553) { value = 0; break; }
+        value = value * 10 + (text[i] - '0');
+    }
+    if (value <= 0 || value > 65535) { SetLastError(ERROR_INVALID_DATA); goto done; }
+    *port = value; ok = 1;
+done:
+    {
+        DWORD saved = GetLastError();
+        if (!ok && info.hProcess) TerminateProcess(info.hProcess, 1);
+        if (overlapped.hEvent) CloseHandle(overlapped.hEvent);
+        if (info.hThread) CloseHandle(info.hThread);
+        if (info.hProcess) CloseHandle(info.hProcess);
+        if (attribute_ready) DeleteProcThreadAttributeList(startup.lpAttributeList);
+        free(startup.lpAttributeList);
+        if (desktop_inherit) CloseDesktop((HDESK)desktop_inherit);
+        if (station_inherit) CloseWindowStation((HWINSTA)station_inherit);
+        if (child_out) CloseHandle(child_out);
+        if (host_out) CloseHandle(host_out);
+        free(line); free(tmp); free(environment);
+        SetLastError(saved);
+    }
+    return ok;
+}
+
+/* Give the container a loopback proxy: a host bridge socket file, then a relay
+ * process in the container that forwards its loopback port to that file. */
+static int start_bridge(Context *c, int proxy_port) {
+    wchar_t *socket_path = NULL, *relay_path = NULL, *helper = NULL;
+    struct sockaddr_un address;
+    Bridge *argument = NULL;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    int ok = 0, relay_port = 0;
+    if (c->relay_port) {
+        if (c->proxy_port == proxy_port) return 1;
+        SetLastError(ERROR_INVALID_PARAMETER); return 0;
+    }
+    if (!sockets_ready()) return 0;
+    socket_path = join(c->path, L"proxy.sock"); relay_path = join(c->path, L"relay.exe");
+    helper = calloc(32768, sizeof(wchar_t));
+    if (!socket_path || !relay_path || !helper) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); goto done; }
+    if (!visjail_unix_address(socket_path, &address)) { SetLastError(ERROR_FILENAME_EXCED_RANGE); goto done; }
+    c->bridge = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (c->bridge == INVALID_SOCKET) { SetLastError((DWORD)WSAGetLastError()); goto done; }
+    c->bridge_open = 1;
+    if (bind(c->bridge, (struct sockaddr *)&address, sizeof(address)) || listen(c->bridge, SOMAXCONN)) {
+        SetLastError((DWORD)WSAGetLastError()); goto done;
+    }
+    /* Connecting to a socket file needs write access to it. */
+    file = CreateFileW(socket_path, READ_CONTROL | WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (file == INVALID_HANDLE_VALUE || !permissions(file, c->sid, FILE_GENERIC_READ | FILE_GENERIC_WRITE, 0)) goto done;
+    argument = malloc(sizeof(*argument));
+    if (!argument) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); goto done; }
+    argument->listener = c->bridge; argument->port = proxy_port;
+    c->bridge_thread = CreateThread(NULL, 0, bridge_accept, argument, 0, NULL);
+    if (!c->bridge_thread) goto done;
+    argument = NULL;
+    /* The container reads the context root, so a copy there runs where the helper cannot. */
+    if (!helper_path(helper, 32768) || !CopyFileW(helper, relay_path, TRUE)) goto done;
+    if (!launch_relay(c, relay_path, socket_path, &relay_port)) goto done;
+    c->proxy_port = proxy_port; c->relay_port = relay_port; ok = 1;
+done:
+    {
+        DWORD saved = GetLastError();
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        free(argument);
+        if (!ok) stop_bridge(c);
+        free(socket_path); free(relay_path); free(helper);
+        SetLastError(saved);
+    }
+    return ok;
+}
+
+/* Point each 127.0.0.1:<proxy> in a value at the relay port instead. */
+static wchar_t *relay_value(const wchar_t *value, int proxy_port, int relay_port) {
+    wchar_t from[32], to[32], *answer, *out;
+    size_t from_length, to_length, count = 0;
+    const wchar_t *at;
+    _snwprintf_s(from, 32, _TRUNCATE, L"127.0.0.1:%d", proxy_port);
+    _snwprintf_s(to, 32, _TRUNCATE, L"127.0.0.1:%d", relay_port);
+    from_length = wcslen(from); to_length = wcslen(to);
+    for (at = wcsstr(value, from); at; at = wcsstr(at + from_length, from))
+        if (at[from_length] < L'0' || at[from_length] > L'9') count++;
+    answer = calloc(wcslen(value) + count * to_length + 1, sizeof(wchar_t));
+    if (!answer) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    for (out = answer; *value;) {
+        if (!wcsncmp(value, from, from_length) && (value[from_length] < L'0' || value[from_length] > L'9')) {
+            memcpy(out, to, to_length * sizeof(wchar_t)); out += to_length; value += from_length;
+        } else *out++ = *value++;
+    }
+    return answer;
+}
+
 int visjail_windows_pid(int id) {
     Process *p;
     int result;
@@ -1177,6 +1399,7 @@ int visjail_windows_destroy(int id) {
     if (c->job && !finish_job(c->job)) {
         result = -(int)GetLastError(); ReleaseSRWLockExclusive(&lock); return result;
     }
+    stop_bridge(c);
     *slot = c->next;
     for (sp = &streams; *sp;) {
         if ((*sp)->context == c) stream_close_locked(sp); else sp = &(*sp)->next;
@@ -1483,18 +1706,17 @@ static int spawn_process(const char *argv_blob, int argv_len, const char *env_bl
     HANDLE child_in = NULL, child_out = NULL, child_err = NULL;
     HANDLE inherit[5 + VISJAIL_MAX_FDS], station_inherit = NULL, desktop_inherit = NULL;
     int inherit_count = 2;
-    DWORD attribute_count = pty ? 4 : 3;
+    DWORD attribute_count = pty ? 3 : 2;
     SIZE_T attribute_size = 0;
     STARTUPINFOEXW startup;
     PROCESS_INFORMATION info;
     SECURITY_CAPABILITIES capabilities;
     SID_AND_ATTRIBUTES granted[2];
-    DWORD policy = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
     HPCON console = NULL;
     HRESULT hr;
     ZeroMemory(&startup, sizeof(startup)); ZeroMemory(&info, sizeof(info));
     if (result) { result[0] = 0; result[1] = result[2] = result[3] = -1; }
-    if (!result || !(flags & VISJAIL_CONFINED) || (flags & ~7) || proxy_port || inbound_port ||
+    if (!result || !(flags & VISJAIL_CONFINED) || (flags & ~7) || proxy_port < 0 || proxy_port > 65535 || inbound_port ||
         !profile || strncmp(profile, "windows:", 8) || !profile[8]) {
         SetLastError(ERROR_INVALID_PARAMETER); return failure(error, error_cap, "Unsupported Windows jail request");
     }
@@ -1513,6 +1735,8 @@ static int spawn_process(const char *argv_blob, int argv_len, const char *env_bl
     if (!c || !c->sealed || c->poisoned) { SetLastError(ERROR_INVALID_STATE); goto fail; }
     app = join(c->path, L"app"); work = join(c->path, L"work"); tmp = join(c->path, L"tmp");
     if (!app || !work || !tmp) goto fail;
+    operation = "Start Windows proxy relay";
+    if (proxy_port && !start_bridge(c, proxy_port)) goto fail;
     {
         const wchar_t *keys[4] = {L"TEMP=", L"TMP=", L"SystemRoot=", L"LOCALAPPDATA="};
         const wchar_t *values[4] = {tmp, tmp, system_root, tmp};
@@ -1536,6 +1760,11 @@ static int spawn_process(const char *argv_blob, int argv_len, const char *env_bl
             for (at = 0; at < envc; at++) if (!_wcsnicmp(env[at], keys[k], key_length)) break;
             if (at < envc) free(env[at]); else envc++;
             env[at] = value;
+        }
+        for (int k = 0; proxy_port && k < envc; k++) {
+            wchar_t *value = relay_value(env[k], c->proxy_port, c->relay_port);
+            if (!value) goto fail;
+            free(env[k]); env[k] = value;
         }
         free(block); block = environment_block(env, envc);
         if (!block) goto fail;
@@ -1602,9 +1831,7 @@ static int spawn_process(const char *argv_blob, int argv_len, const char *env_bl
     ZeroMemory(&capabilities, sizeof(capabilities)); capabilities.AppContainerSid = c->sid;
     capabilities.Capabilities = granted; capabilities.CapabilityCount = 2;
     if (!UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-            &capabilities, sizeof(capabilities), NULL, NULL) ||
-        !UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
-            &policy, sizeof(policy), NULL, NULL)) goto fail;
+            &capabilities, sizeof(capabilities), NULL, NULL)) goto fail;
     operation = "Pass private Windows desktop handles";
     if (!DuplicateHandle(GetCurrentProcess(), c->station, GetCurrentProcess(), &station_inherit,
             0, TRUE, DUPLICATE_SAME_ACCESS) ||

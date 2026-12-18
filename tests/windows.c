@@ -1,5 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0A00
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -94,6 +96,71 @@ static int spawn_v2(int r[4], const char *const *args, const visjail_launch_op *
     }
     return visjail_spawn_v2(blob, (int)used, "", 1, work, profile, VISJAIL_CONFINED, 0, 0, 0, 0,
                             ops, op_count, fds, fd_count, r, error, sizeof(error));
+}
+
+/* A stand-in for the gateway proxy: answers every request with 200. */
+static DWORD WINAPI fake_proxy(void *argument) {
+    SOCKET listener = (SOCKET)(UINT_PTR)argument, client;
+    char request[CAP];
+    static const char reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    while ((client = accept(listener, NULL, NULL)) != INVALID_SOCKET) {
+        int used = 0, count;
+        while (used < CAP - 1 && (count = recv(client, request + used, CAP - 1 - used, 0)) > 0) {
+            used += count;
+            request[used] = '\0';
+            if (strstr(request, "\r\n\r\n")) break;
+        }
+        send(client, reply, (int)sizeof(reply) - 1, 0);
+        shutdown(client, SD_SEND);
+        closesocket(client);
+    }
+    return 0;
+}
+
+/* The guest reaches the host proxy only through the jail relay, as on macOS and Linux. */
+static void proxy(const char *guest) {
+    WSADATA data;
+    SOCKET listener;
+    SOCKADDR_IN address = {0};
+    int length = sizeof(address), r[4];
+    char env[128], port[16], blob[CAP], out[CAP], err[CAP];
+    size_t used;
+    HANDLE thread;
+    CHECK(WSAStartup(MAKEWORD(2, 2), &data) == 0);
+    listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    CHECK(listener != INVALID_SOCKET);
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(listener, (SOCKADDR *)&address, sizeof(address)) == 0 && listen(listener, 8) == 0);
+    CHECK(getsockname(listener, (SOCKADDR *)&address, &length) == 0);
+    thread = CreateThread(NULL, 0, fake_proxy, (void *)(UINT_PTR)listener, 0, NULL);
+    CHECK(thread != NULL);
+    CHECK(sprintf_s(port, sizeof(port), "%u", ntohs(address.sin_port)) > 0);
+    length = sprintf_s(env, sizeof(env), "HTTP_PROXY=http://t:vis@127.0.0.1:%s", port);
+    CHECK(length > 0);
+    used = strlen(guest) + 1;
+    memcpy(blob, guest, used);
+    memcpy(blob + used, "proxy", 6);
+    used += 6;
+    memcpy(blob + used, port, strlen(port) + 1);
+    used += strlen(port) + 1;
+    CHECK(visjail_spawn(blob, (int)used, env, length + 1, work, profile, VISJAIL_CONFINED,
+          0, 0, ntohs(address.sin_port), 0, r, error, sizeof(error)) == 0);
+    CHECK(visjail_close(r[1]) == 0);
+    capture(r[2], out);
+    capture(r[3], err);
+    if (*err) fputs(err, stderr);
+    CHECK(strstr(out, "PROXY_OK") != NULL);
+    wait_exit(r[0], 0);
+    CHECK(visjail_close(r[2]) == 0 && visjail_close(r[3]) == 0);
+    /* One context serves one proxy port. */
+    error[0] = '\0';
+    CHECK(visjail_spawn(blob, (int)used, env, length + 1, work, profile, VISJAIL_CONFINED,
+          0, 0, ntohs(address.sin_port) == 1 ? 2 : 1, 0, r, error, sizeof(error)) < 0);
+    error[0] = '\0';
+    closesocket(listener);
+    CHECK(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0 && CloseHandle(thread));
+    WSACleanup();
 }
 
 /* Launch operations and a passed handle reach the confined guest. */
@@ -257,7 +324,8 @@ int wmain(int argc, wchar_t **argv) {
     const char *caps = visjail_capabilities();
     CHECK(strstr(caps, "\"launch_ops\"") && strstr(caps, "\"pass_fds\""));
     CHECK(strstr(caps, "\"platform\":\"windows\"") && strstr(caps, "\"profile\":\"copy-in\"") &&
-          strstr(caps, "\"network_off\"") && !strstr(caps, "\"proxy_port\""));
+          strstr(caps, "\"network_off\"") && strstr(caps, "\"proxy_port\"") &&
+          !strstr(caps, "\"inbound_port\""));
     utf8(argv[1], directory);
     utf8(argv[2], source);
     utf8(argv[3], input);
@@ -317,7 +385,7 @@ int wmain(int argc, wchar_t **argv) {
     utf8(read_new, read_new8);
     error[0] = '\0';
     CHECK(visjail_spawn(guest, (int)strlen(guest) + 1, "", 1, NULL, profile,
-        VISJAIL_CONFINED, 0, 0, 1, 0, refused, error, sizeof(error)) < 0);
+        VISJAIL_CONFINED, 0, 0, 0, 1, refused, error, sizeof(error)) < 0);
     error[0] = '\0';
     HANDLE mutation = CreateFileW(path, FILE_WRITE_DATA | DELETE,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
@@ -371,6 +439,7 @@ int wmain(int argc, wchar_t **argv) {
         CHECK(strcpy_s(work, CAP, private_work) == 0);
         probe(read_grant);
     }
+    proxy(guest);
     tree(guest);
     launch(guest);
     cpu_limit(guest);

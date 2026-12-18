@@ -33,14 +33,14 @@ try {
     $helper = Join-Path $out 'visjail-ui.exe'
     & cl.exe /nologo /std:c11 /MT /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS `
         "/Fo$stage/windows-ui.obj" "/Fe$helper" (Join-Path $PSScriptRoot 'windows_ui.c') `
-        /link advapi32.lib userenv.lib user32.lib
+        /link advapi32.lib userenv.lib user32.lib ws2_32.lib
     if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) { throw 'MSVC produced no visjail-ui.exe' }
     Write-Output $helper
     $library = Join-Path $out 'visjail.dll'
     & cl.exe /nologo /std:c11 /LD /MT /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS `
         "/Fo$stage/" "/Fe$library" (Join-Path $PSScriptRoot 'visjail_windows.c') `
         (Join-Path $PSScriptRoot 'capabilities.c') `
-        /link "/IMPLIB:$out/visjail.lib" @exports advapi32.lib userenv.lib user32.lib bcrypt.lib shell32.lib ole32.lib uuid.lib onecoreuap.lib
+        /link "/IMPLIB:$out/visjail.lib" @exports advapi32.lib userenv.lib user32.lib bcrypt.lib shell32.lib ole32.lib uuid.lib onecoreuap.lib ws2_32.lib
     if (-not (Test-Path -LiteralPath $library -PathType Leaf)) { throw 'MSVC produced no visjail.dll' }
     Write-Output $library
 }

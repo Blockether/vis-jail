@@ -102,7 +102,7 @@ static void sealed_metadata(const wchar_t *path) {
     if (file == INVALID_HANDLE_VALUE) return;
     check(GetFileInformationByHandleEx(file, FileIdInfo, &actual, sizeof(actual)) &&
         same_file_id(&expected, &actual), "metadata handle names the same sealed object");
-    /* LPAC does not have access to the Mount Manager for DOS or GUID names. */
+    /* An AppContainer does not have access to the Mount Manager for DOS or GUID names. */
     length = GetFinalPathNameByHandleW(file, resolved, 32768,
         appcontainer ? VOLUME_NAME_NONE : VOLUME_NAME_DOS);
     check(length > 0 && length < 32768, "resolve sealed metadata final path");
@@ -144,32 +144,33 @@ static void system_root_check(void) {
           "SystemRoot is the OS-derived Windows directory");
 }
 
-/* Check effective LPAC access to both package groups, not just a token-information flag. */
-static void lpac_check(HANDLE token) {
+/* Check effective access to both package groups, not just a token-information flag.
+   A full AppContainer (not LPAC) holds both: NUL and sockets need it. */
+static void package_check(HANDLE token) {
     HANDLE impersonation = NULL;
     PSECURITY_DESCRIPTOR descriptor = NULL;
     GENERIC_MAPPING mapping = {0};
     PRIVILEGE_SET initial = {0}, *privileges = &initial;
     DWORD size = sizeof(initial), granted = 0;
     BOOL allowed = FALSE, checked;
-    check(DuplicateToken(token, SecurityImpersonation, &impersonation), "duplicate LPAC token for access check");
+    check(DuplicateToken(token, SecurityImpersonation, &impersonation), "duplicate AppContainer token for access check");
     if (!impersonation) return;
     check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
               L"O:SYG:SYD:(A;;0x3;;;WD)(A;;0x1;;;S-1-15-2-1)(A;;0x2;;;S-1-15-2-2)",
-              SDDL_REVISION_1, &descriptor, NULL), "LPAC package access descriptor");
+              SDDL_REVISION_1, &descriptor, NULL), "package access descriptor");
     if (descriptor) {
         checked = AccessCheck(descriptor, impersonation, MAXIMUM_ALLOWED, &mapping,
             privileges, &size, &granted, &allowed);
         if (!checked && GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
             privileges = malloc(size);
-            check(privileges != NULL, "LPAC access-check privilege buffer");
+            check(privileges != NULL, "package access-check privilege buffer");
             if (privileges) checked = AccessCheck(descriptor, impersonation, MAXIMUM_ALLOWED, &mapping,
                 privileges, &size, &granted, &allowed);
         }
-        check(checked, "kernel LPAC access check");
+        check(checked, "kernel package access check");
         if (checked) {
-            printf("LPAC_ACCESS=%lu\n", granted);
-            check(allowed && granted == 0x2, "LPAC allows restricted packages, not all application packages");
+            printf("PACKAGE_ACCESS=%lu\n", granted);
+            check(allowed && granted == 0x3, "a full AppContainer holds all and restricted application packages");
         }
         LocalFree(descriptor);
     }
@@ -186,7 +187,7 @@ static void token_check(void) {
     if (!token) return;
     check(GetTokenInformation(token, TokenIsAppContainer, &value, sizeof(value), &size)
           && value == 1, "AppContainer token");
-    lpac_check(token);
+    package_check(token);
     if (GetTokenInformation(token, TokenIntegrityLevel, data, sizeof(data), &size)) {
         PSID integrity = ((TOKEN_MANDATORY_LABEL *)data)->Label.Sid;
         DWORD rid = *GetSidSubAuthority(integrity, (DWORD)*GetSidSubAuthorityCount(integrity) - 1);
@@ -335,7 +336,6 @@ static void network_one(int family, int type, unsigned short port, int public_ad
     int length, result, error;
     u_long nonblocking = 1;
     if (socket_handle == INVALID_SOCKET) {
-        /* LPAC can deny socket creation before connect/send can be attempted. */
         error = WSAGetLastError();
         if (error != WSAEACCES) {
             fprintf(stderr, "FAIL socket creation family=%d type=%d public=%d error=%d\n",
@@ -359,15 +359,73 @@ static void network_one(int family, int type, unsigned short port, int public_ad
         length = sizeof(*ipv6);
     }
     check(ioctlsocket(socket_handle, FIONBIO, &nonblocking) == 0, "bounded network probe");
-    if (type == SOCK_STREAM) result = connect(socket_handle, (SOCKADDR *)&address, length);
-    else result = sendto(socket_handle, "x", 1, 0, (SOCKADDR *)&address, length);
-    error = WSAGetLastError();
-    if (result != SOCKET_ERROR || error != WSAEACCES) {
-        fprintf(stderr, "FAIL network family=%d type=%d public=%d result=%d error=%d\n",
-                family, type, public_address, result, error);
-        failures++;
+    if (type == SOCK_STREAM) {
+        result = connect(socket_handle, (SOCKADDR *)&address, length);
+        error = WSAGetLastError();
+        /* The AppContainer firewall refuses at once or drops the SYN; it never connects. */
+        if (result == SOCKET_ERROR && error == WSAEWOULDBLOCK) {
+            fd_set writable, failed;
+            TIMEVAL wait = {2, 0};
+            FD_ZERO(&writable);
+            FD_ZERO(&failed);
+            FD_SET(socket_handle, &writable);
+            FD_SET(socket_handle, &failed);
+            result = select(0, NULL, &writable, &failed, &wait);
+            if (result == 0 || FD_ISSET(socket_handle, &failed)) error = WSAEACCES;
+            else result = 0;
+        }
+        if (error != WSAEACCES) {
+            fprintf(stderr, "FAIL network family=%d type=%d public=%d result=%d error=%d\n",
+                    family, type, public_address, result, error);
+            failures++;
+        }
+    } else {
+        result = sendto(socket_handle, "x", 1, 0, (SOCKADDR *)&address, length);
+        error = WSAGetLastError();
+        /* A dropped datagram is not visible to the sender. */
+        if (result == SOCKET_ERROR && error != WSAEACCES) {
+            fprintf(stderr, "FAIL network family=%d type=%d public=%d result=%d error=%d\n",
+                    family, type, public_address, result, error);
+            failures++;
+        }
     }
     closesocket(socket_handle);
+}
+
+/* The proxy reaches the guest only through the jail relay: the direct port stays closed. */
+static void proxy_check(const wchar_t *direct) {
+    WSADATA data;
+    wchar_t value[512];
+    const wchar_t *colon;
+    unsigned short relay, origin = (unsigned short)_wtoi(direct);
+    SOCKET s;
+    SOCKADDR_IN address = {0};
+    char reply[64] = {0};
+    const char request[] = "GET http://example.invalid/ HTTP/1.1\r\nHost: example.invalid\r\n\r\n";
+    int got = 0, n;
+    DWORD timeout = 5000;
+    check(WSAStartup(MAKEWORD(2, 2), &data) == 0, "Winsock startup");
+    check(GetEnvironmentVariableW(L"HTTP_PROXY", value, 512) > 0, "HTTP_PROXY is set");
+    colon = wcsrchr(value, L':');
+    relay = colon ? (unsigned short)_wtoi(colon + 1) : 0;
+    check(relay != 0 && relay != origin, "HTTP_PROXY names the relay, not the host port");
+    network_one(AF_INET, SOCK_STREAM, origin, 0);
+    s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    check(s != INVALID_SOCKET, "relay socket");
+    if (s != INVALID_SOCKET) {
+        address.sin_family = AF_INET;
+        address.sin_port = htons(relay);
+        InetPtonW(AF_INET, L"127.0.0.1", &address.sin_addr);
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout, sizeof(timeout));
+        check(connect(s, (SOCKADDR *)&address, sizeof(address)) == 0, "connect the relay");
+        check(send(s, request, (int)sizeof(request) - 1, 0) == (int)sizeof(request) - 1, "send through the relay");
+        while (got < (int)sizeof(reply) - 1 &&
+               (n = recv(s, reply + got, (int)sizeof(reply) - 1 - got, 0)) > 0) got += n;
+        check(strncmp(reply, "HTTP/1.1 200", 12) == 0, "the host proxy answers through the relay");
+        closesocket(s);
+    }
+    WSACleanup();
+    if (!failures) puts("PROXY_OK");
 }
 
 static void network_check(int argc, wchar_t **argv) {
@@ -2123,6 +2181,7 @@ int wmain(int argc, wchar_t **argv) {
         if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
     }
     else if (wcscmp(argv[1], L"network") == 0) network_check(argc, argv);
+    else if (wcscmp(argv[1], L"proxy") == 0 && argc == 3) proxy_check(argv[2]);
     else if (wcscmp(argv[1], L"descendant") == 0) {
         child_check(L"token", 0, 0);
         child_check(L"sleep", CREATE_BREAKAWAY_FROM_JOB | CREATE_SUSPENDED, 1);

@@ -2,6 +2,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0A00
 #include <errno.h>
+#include <stdio.h>
+#include "windows_pump.h"
 #include "windows_ui.h"
 
 static HANDLE inherited_handle(const wchar_t *text) {
@@ -16,6 +18,42 @@ static HANDLE inherited_handle(const wchar_t *text) {
     return (HANDLE)(uintptr_t)value;
 }
 
+/* Proxy relay. It runs inside the AppContainer, which cannot reach host loopback:
+ * it listens on the container's 127.0.0.1, prints its port on stdout, and joins each
+ * connection to the host bridge socket file named in argv[2]. */
+static int relay(const wchar_t *socket_path) {
+    WSADATA data;
+    struct sockaddr_un bridge;
+    struct sockaddr_in local;
+    int length = sizeof(local);
+    char line[16];
+    DWORD written;
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    SOCKET listener;
+    if (WSAStartup(MAKEWORD(2, 2), &data) || !visjail_unix_address(socket_path, &bridge)) return 1;
+    listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener == INVALID_SOCKET) return 1;
+    ZeroMemory(&local, sizeof(local));
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(listener, (struct sockaddr *)&local, sizeof(local)) || listen(listener, SOMAXCONN) ||
+        getsockname(listener, (struct sockaddr *)&local, &length)) return 1;
+    length = _snprintf_s(line, sizeof(line), _TRUNCATE, "%u\n", (unsigned)ntohs(local.sin_port));
+    if (length <= 0 || !WriteFile(out, line, (DWORD)length, &written, NULL) || written != (DWORD)length) return 1;
+    CloseHandle(out);
+    for (;;) {
+        SOCKET client = accept(listener, NULL, NULL), host;
+        if (client == INVALID_SOCKET) return 1;
+        host = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (host == INVALID_SOCKET || connect(host, (struct sockaddr *)&bridge, sizeof(bridge))) {
+            if (host != INVALID_SOCKET) closesocket(host);
+            closesocket(client);
+            continue;
+        }
+        visjail_pump_start(client, host);
+    }
+}
+
 int wmain(int argc, wchar_t **argv) {
     HANDLE mapping = NULL, ready = NULL, ack = NULL;
     VisjailUiTransfer *shared = NULL, request;
@@ -27,6 +65,7 @@ int wmain(int argc, wchar_t **argv) {
     SECURITY_ATTRIBUTES attributes = {sizeof(attributes), NULL, FALSE};
     DWORD error = ERROR_INVALID_PARAMETER;
     int result = 1;
+    if (argc == 3 && !wcscmp(argv[1], L"relay")) return relay(argv[2]);
     if (argc != 4 || !(mapping = inherited_handle(argv[1])) || !(ready = inherited_handle(argv[2])) ||
         !(ack = inherited_handle(argv[3])) || mapping == ready || mapping == ack || ready == ack) goto done;
     if (!SetHandleInformation(mapping, HANDLE_FLAG_INHERIT, 0) ||

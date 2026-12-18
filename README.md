@@ -84,7 +84,7 @@ meets every requirement of the host policy.
 | --- | --- | --- |
 | `darwin` | `live-path` | `seatbelt_profile`, `owner_mark`, `unconfined` |
 | `linux` | `live-path` | `bubblewrap_argv`, `proxy_port`, `inbound_port`, `unconfined`. Also `landlock_profile` with Landlock ABI 3 or later, and `signal_scope` and `abstract_unix_scope` with ABI 6 or later. |
-| `windows` | `copy-in` | `staged_app`, `private_work`, `private_tmp`, `host_grant`, `network_off` |
+| `windows` | `copy-in` | `staged_app`, `private_work`, `private_tmp`, `host_grant`, `network_off`, `proxy_port` |
 
 Every platform also reports `launch_ops` and `pass_fds`. `visjail_spawn_v2` takes two
 arrays before the result buffer. Use NULL and zero for each empty array.
@@ -128,8 +128,14 @@ field is absent. `abstract_unix_scope` applies to the Landlock profile only.
 On [macOS and Linux][unix-source], set `VISJAIL_CONFINED` for a confined launch.
 Clear it only for a launch that the host explicitly trusts. Both launch modes
 use the same stream functions and process-group signaling.
-[Windows][windows-source] requires `VISJAIL_CONFINED` and rejects nonzero
-`proxy_port` or `inbound_port`.
+[Windows][windows-source] requires `VISJAIL_CONFINED` and rejects a nonzero
+`inbound_port`. With `proxy_port`, the context starts a relay once: the host
+listens on a socket file in the context directory and forwards to
+`127.0.0.1:<proxy_port>`, and `visjail-ui.exe relay`, copied into the context
+and run in the same AppContainer, listens on a loopback port of the container.
+Each `127.0.0.1:<proxy_port>` in the environment points at that port. A context
+serves one proxy port; a different one is refused. The direct host port stays
+closed to the container.
 
 ## Start and stop a process
 
@@ -249,9 +255,13 @@ stay on the tree. No process holds that package after the host ends. The
 label remains until the host removes it. A hard link in a granted tree shares
 its security data with all other names of the same file.
 
-The child token holds two capabilities: `registryRead`, for the system
-side-by-side registry key, and `lpacInstrumentation`, for event tracing
-registration that .NET programs such as PowerShell need at startup.
+The child runs as a full AppContainer, not a less privileged one, so it can
+create sockets and use loopback inside its own container. The firewall still
+refuses the host loopback, the LAN and the internet: it holds no network
+capability. The NUL device stays closed to every AppContainer. The token holds
+two capabilities: `registryRead`, for the system side-by-side registry key, and
+`lpacInstrumentation`, for event tracing registration that .NET programs such
+as PowerShell need at startup.
 
 Process and stream IDs are not Windows handles. When `visjail_wait` returns 1
 for the main process, no descendants remain in its job. When the host no
