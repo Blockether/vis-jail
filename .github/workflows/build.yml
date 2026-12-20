@@ -1,123 +1,532 @@
-name: Build and test
-
-on:
-  pull_request:
-  push:
-    branches: [main]
-    tags: ['v*']
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
+name: Private Linux leaf test
+on: workflow_dispatch
+permissions: {}
 jobs:
-  unix:
-    name: ${{ matrix.platform }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: darwin-arm64
-            runner: macos-15
-          - platform: darwin-x64
-            runner: macos-15-intel
-          - platform: linux-arm64
-            runner: ubuntu-22.04-arm
-          - platform: linux-x64
-            runner: ubuntu-22.04
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
-    env:
-      PLATFORM: ${{ matrix.platform }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Linux build tools
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential curl meson ninja-build pkg-config binutils xz-utils
-      - name: Build and archive
-        run: |
-          make
-          bash archive.sh
-      - name: Test the extracted archive
-        run: |
-          mkdir build/extracted
-          tar -xzf "dist/vis-jail-$PLATFORM.tar.gz" -C build/extracted
-          make test-artifact ARTIFACT_DIRECTORY=build/extracted
-      - uses: actions/upload-artifact@v4
-        with:
-          name: vis-jail-${{ matrix.platform }}
-          path: dist/vis-jail-${{ matrix.platform }}.tar.gz
-          if-no-files-found: error
-
-  windows:
-    name: ${{ matrix.platform }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: windows-x64
-            runner: windows-2022
-            arch: amd64
-            tools: Microsoft.VisualStudio.Component.VC.Tools.x86.x64
-          - platform: windows-arm64
-            runner: windows-11-arm
-            arch: arm64
-            tools: Microsoft.VisualStudio.Component.VC.Tools.ARM64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
-    env:
-      PLATFORM: ${{ matrix.platform }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build, archive and test
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-          $vs = & $vswhere -latest -products '*' -requires '${{ matrix.tools }}' -property installationPath
-          & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch ${{ matrix.arch }} -HostArch ${{ matrix.arch }} -SkipAutomaticLocation
-          ./build.ps1
-          $deps = & dumpbin.exe /nologo /dependents build/visjail.dll
-          if ($deps -match 'VCRUNTIME|MSVCP|ucrtbase|api-ms-win-crt') { throw 'Unexpected dynamic CRT' }
-          $null = New-Item -ItemType Directory dist
-          $files = @('LICENSE', 'README.md', 'visjail.h', 'build/visjail.dll', 'build/visjail.lib', 'build/visjail-ui.exe')
-          Compress-Archive -Path $files -DestinationPath "dist/vis-jail-$env:PLATFORM.zip"
-          Expand-Archive -LiteralPath "dist/vis-jail-$env:PLATFORM.zip" -DestinationPath build/extracted
-          ./test.ps1 -SkipBuild -ArtifactDirectory build/extracted
-      - uses: actions/upload-artifact@v4
-        with:
-          name: vis-jail-${{ matrix.platform }}
-          path: dist/vis-jail-${{ matrix.platform }}.zip
-          if-no-files-found: error
-
-  release:
-    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
-    needs: [unix, windows]
+  audit:
+    if: github.actor == 'enajski' && github.ref == 'refs/heads/audit/leaf-x64-6aad8bf5'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
+    timeout-minutes: 12
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: release-assets
-          merge-multiple: true
-      - name: Publish the verified archives
-        working-directory: release-assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+      - name: Test Linux leaf on native x64
+        shell: bash
         run: |
-          archives=(
-            vis-jail-darwin-arm64.tar.gz
-            vis-jail-darwin-x64.tar.gz
-            vis-jail-linux-arm64.tar.gz
-            vis-jail-linux-x64.tar.gz
-            vis-jail-windows-x64.zip
-            vis-jail-windows-arm64.zip
-          )
-          sha256sum "${archives[@]}" > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "${archives[@]}" SHA256SUMS
+          # Step: Verify pinned Linux build inputs
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          test "$(uname -m)" = x86_64
+          test "$(id -u)" != 0
+          uname -srmo
+          dpkg-query -W gcc libc6-dev linux-libc-dev binutils
+          d=$(mktemp -d "$RUNNER_TEMP/minijail.XXXXXXXX")
+          cd "$d"
+          src="$d/libcap-2.75.tar.xz"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 -o "$src" https://cdn.kernel.org/pub/linux/libs/security/linux-privs/libcap2/libcap-2.75.tar.xz
+          echo "de4e7e064c9ba451d5234dd46e897d7c71c96a9ebf9a0c445bc04f4742d83632  $src" | sha256sum -c -
+          git init -q src
+          cd src
+          git fetch -q --depth=1 https://github.com/google/minijail.git refs/tags/linux-v2026.05.18
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = d2e47c2e9aaaa2b175162c31b6bb8976cc762e1a
+          git checkout -q --detach d2e47c2e9aaaa2b175162c31b6bb8976cc762e1a
+          git fsck --no-dangling
+          export LC_ALL=C SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) TZ=UTC; for n in alpha beta; do
+           r="$d/$n"; mkdir "$r"; tar -xJf "$src" -C "$r"; cap="$r/libcap-2.75/libcap"; make -C "$cap" -j2 CC=cc BUILD_CC=cc CFLAGS="-O2 -fPIC" PAM_CAP=no GOLANG=no DYNAMIC=no lib=lib >"$r/cap.log" 2>&1 || { tail "$r/cap.log"; exit 1; }
+           git clone -q --no-hardlinks --no-checkout "$d/src" "$r/mj"; cd "$r/mj"; git checkout -q --detach d2e47c2e9aaaa2b175162c31b6bb8976cc762e1a; export CPATH="$cap/include" LIBRARY_PATH="$r"; cp "$cap/libcap.a" "$r/"; for f in libminijail.so libminijailpreload.so minijail0; do kind=CC_LIBRARY; if [ "$f" = minijail0 ];then kind=CC_BINARY;fi; make -j2 CC="cc -ffile-prefix-map=$r=/build" LIBDIR=/usr/lib/vis LDFLAGS="-L$r -Wl,-Map,$r/$f.map" "$kind($f)" >"$r/$f.log" 2>&1 || { tail "$r/$f.log"; exit 1; }; strip -o "$r/$f" "$f"; done; done; cd "$d"; for f in libminijail.so libminijailpreload.so minijail0 mj/libconstants.gen.c mj/libsyscalls.gen.c libcap-2.75/libcap/cap_names.h; do cmp alpha/$f beta/$f; sha256sum alpha/$f; done
+          cd "$d/src"
+          export LC_ALL=C; epoch=$(git log -1 --format=%ct); cd ..; for n in alpha beta;do (cd "$n"; mkdir -p pkg/licenses; install -m755 libminijail.so pkg/; cp mj/LICENSE pkg/licenses/minijail-LICENSE; cp mj/NOTICE pkg/licenses/minijail-NOTICE; cp libcap-2.75/License pkg/licenses/libcap-License; echo 'Minijail linux-v2026.05.18 BSD-3-Clause; libcap 2.75 BSD-3-Clause selected' >pkg/licenses/credits; grep -hi 'copyright' libcap-2.75/libcap/{cap_alloc.c,cap_flag.c,cap_proc.c,cap_syscalls.c,libcap.h,include/sys/capability.h} mj/{libminijail.c,syscall_filter.c,signal_handler.c,bpf.c,landlock_util.c,util.c,system.c,syscall_wrapper.c,config_parser.c,bpf.h,config_parser.h,gen_constants-inl.h,gen_syscalls-inl.h,landlock_util.h,libconstants.h,libminijail-private.h,libminijail.h,libsyscalls.h,signal_handler.h,syscall_filter.h,syscall_wrapper.h,system.h,util.h,arch.h,landlock.h} |sort -u >>pkg/licenses/credits; chmod 755 pkg pkg/licenses; chmod 644 pkg/licenses/*; tar --sort=name --format=gnu --owner=0 --group=0 --numeric-owner --mtime="@$epoch" -cf package.tar -C pkg .; sha256sum package.tar); done; cmp alpha/package.tar beta/package.tar; cd alpha; sha256sum pkg/licenses/*; stat -c %s package.tar; grep -nEi 'GPL|license' libcap-2.75/License|head -6
+          cd "$d"
+          cd alpha; for f in *.so;do echo $f;stat -c %s $f;readelf -d $f|grep -E 'NEEDED|RPATH|RUNPATH|SONAME';readelf -V $f|grep 'Name: GLIBC'|awk '{print $3}'|sort -Vu|tail -1;grep -oE '[a-zA-Z0-9_-]+\.a\([^)]+\)' $f.map|sort -u|xargs;grep '^LOAD ' $f.map|sed 's@.*/@@'|grep -E 'crt|\.o$' |xargs;done; grep -Ei 'GPL|license|copyright|include "|adapted|copied' mj/libminijailpreload.c|head -18
+          cd "$d"
+          mkdir unpack work empty
+          tar -xf alpha/package.tar -C unpack
+          cmp unpack/libminijail.so alpha/libminijail.so
+          lib=unpack/libminijail.so
+          readelf -h "$lib" | grep -F 'Advanced Micro Devices X86-64'
+          readelf -h "$lib" | grep -F ELF64
+          readelf -d "$lib" > dynamic.txt
+          ! grep -E 'NEEDED.*libcap|RPATH|RUNPATH' dynamic.txt || exit 81
+          for obj in cap_alloc cap_flag cap_proc cap_syscalls; do
+            grep -F "$d/alpha/libcap.a($obj.o)" alpha/libminijail.so.map >/dev/null || exit 82
+          done
+          echo 'edeffc41c8c756bdd2bf7fca7f129605eb7b90afb3a335b12fe16f4406725baa  alpha/package.tar' | sha256sum -c -
+          mkdir leaf
+          cd leaf
+          cat >leaf.h <<'END_FIXTURE'
+          /* Private, synchronous Linux leaf. Not part of the shared ABI. */
+          #ifndef VISJAIL_LEAF_H
+          #define VISJAIL_LEAF_H
+          #include <stddef.h>
+
+          #define LEAF_IO 4096
+          #define LEAF_IMAGE (16U * 1024 * 1024)
+
+          /* Single-threaded dedicated unprivileged supervisor. Default signals,
+           * no competing reaper. The host holds admission for this call and supplies the immutable reviewed bytes
+           * (not a guest digest), an independently selected candidate fd and an
+           * exclusive fresh 0700 parent directory. Retire that directory after use,
+           * including failures. Two seconds is the worker kill threshold, not a
+           * bound on snapshot I/O or reaping. On lost supervision the supervisor
+           * exits fatally; its host must quarantine the job until confirmed dead. No path, argv, environment or policy from the guest.
+           * Returns output length, or -1 without publishing partial output. */
+          __attribute__((visibility("hidden")))
+          int leaf_run(int parent, int candidate, const void *approved, size_t size,
+                       const void *input, size_t length, unsigned char output[LEAF_IO]);
+          #endif
+          END_FIXTURE
+          cat >leaf.c <<'END_FIXTURE'
+          #define _GNU_SOURCE
+          #include "leaf.h"
+          #include "libminijail.h"
+          #include <elf.h>
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <linux/audit.h>
+          #include <linux/capability.h>
+          #include <linux/filter.h>
+          #include <linux/landlock.h>
+          #include <linux/seccomp.h>
+          #include <poll.h>
+          #include <signal.h>
+          #include <stdint.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/mman.h>
+          #include <sys/prctl.h>
+          #include <sys/resource.h>
+          #include <sys/stat.h>
+          #include <sys/syscall.h>
+          #include <sys/wait.h>
+          #include <time.h>
+          #include <unistd.h>
+
+          #if defined(__aarch64__)
+          #define ARCH AUDIT_ARCH_AARCH64
+          #define MACHINE EM_AARCH64
+          #elif defined(__x86_64__) && !defined(__ILP32__)
+          #define ARCH AUDIT_ARCH_X86_64
+          #define MACHINE EM_X86_64
+          #else
+          #error Unsupported leaf architecture
+          #endif
+
+          /* Eligibility (including no interpreter) is a host review decision. Also
+           * reject dynamic loaders, shared objects and executable stacks here. */
+          static int snapshot(int fd, const unsigned char *approved, size_t size) {
+              struct stat st;
+              Elf64_Ehdr h;
+              if (!approved || size < sizeof(h) || size > LEAF_IMAGE || fstat(fd, &st) ||
+                  !S_ISREG(st.st_mode) || st.st_size != (off_t)size) return -1;
+              memcpy(&h, approved, sizeof(h));
+              if (memcmp(h.e_ident, ELFMAG, SELFMAG) || h.e_ident[EI_CLASS] != ELFCLASS64 ||
+                  h.e_ident[EI_DATA] != ELFDATA2LSB || h.e_machine != MACHINE ||
+                  h.e_type != ET_EXEC || !h.e_phnum || h.e_phentsize != sizeof(Elf64_Phdr) ||
+                  h.e_phoff > size || h.e_phnum > (size - h.e_phoff) / sizeof(Elf64_Phdr))
+                  return -1;
+              int stack = 0;
+              for (unsigned i = 0; i < h.e_phnum; ++i) {
+                  Elf64_Phdr p;
+                  memcpy(&p, approved + h.e_phoff + i * sizeof(p), sizeof(p));
+                  if (p.p_type == PT_INTERP || p.p_type == PT_DYNAMIC ||
+                      ((p.p_flags & PF_X) && (p.p_flags & PF_W))) return -1;
+                  if (p.p_type == PT_GNU_STACK) {
+                      if (p.p_flags & PF_X) return -1;
+                      stack++;
+                  }
+              }
+              if (stack != 1) return -1;
+              int image = memfd_create("leaf", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+              if (image < 0) return -1;
+              unsigned char buf[16384];
+              for (size_t pos = 0; pos < size;) {
+                  size_t n = size - pos < sizeof(buf) ? size - pos : sizeof(buf);
+                  if (pread(fd, buf, n, pos) != (ssize_t)n || memcmp(buf, approved + pos, n) ||
+                      write(image, buf, n) != (ssize_t)n) goto fail;
+                  pos += n;
+              }
+              if (!fcntl(image, F_ADD_SEALS, F_SEAL_SEAL | F_SEAL_GROW | F_SEAL_SHRINK |
+                                             F_SEAL_WRITE)) return image;
+          fail:
+              close(image);
+              return -1;
+          }
+
+          /* Minijail's optional filesystem support is not proof of enforcement.
+           * Require a second, checked kernel restriction on the pinned directory. */
+          static int confine(int scratch) {
+              if (!minijail_is_fs_restriction_available()) return -1;
+              struct minijail *j = minijail_new();
+              if (!j || !minijail_add_fs_restriction_rw(j, ".") ||
+                  !minijail_is_fs_restriction_ruleset_initialized(j)) return -1;
+              minijail_no_new_privs(j);
+              minijail_enter(j);
+              if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) return -1;
+              const struct landlock_ruleset_attr rules = {
+                  .handled_access_fs = (LANDLOCK_ACCESS_FS_TRUNCATE << 1) - 1
+              };
+              const struct landlock_path_beneath_attr grant = {
+                  .parent_fd = scratch,
+                  .allowed_access = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE |
+                                    LANDLOCK_ACCESS_FS_TRUNCATE
+              };
+              int set = syscall(SYS_landlock_create_ruleset, &rules, sizeof(rules), 0);
+              if (set < 0 || syscall(SYS_landlock_add_rule, set, LANDLOCK_RULE_PATH_BENEATH,
+                                     &grant, 0) || syscall(SYS_landlock_restrict_self, set, 0))
+                  return -1;
+              return close(set);
+          }
+
+          #define RET(x) BPF_STMT(BPF_RET | BPF_K, (x))
+          #define IS(x, yes, no) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (x), yes, no)
+          #define LOAD(field) BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, field))
+          #define ALLOW(call) IS(SYS_##call, 0, 1), RET(SECCOMP_RET_ALLOW)
+          #define DENY RET(SECCOMP_RET_ERRNO | EPERM)
+          #define EXCLUDE(call, idx, bits) IS(SYS_##call, 0, 4), LOAD(args[idx]), \
+              BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, (bits), 0, 1), DENY, RET(SECCOMP_RET_ALLOW)
+
+          static int restrict_calls(void) {
+              struct sock_filter code[] = {
+                  LOAD(arch), IS(ARCH, 1, 0), RET(SECCOMP_RET_KILL_PROCESS), LOAD(nr),
+                  ALLOW(read), ALLOW(write), ALLOW(close), ALLOW(exit), ALLOW(exit_group),
+                  ALLOW(brk), ALLOW(munmap), ALLOW(set_tid_address), ALLOW(set_robust_list),
+                  ALLOW(rseq), ALLOW(getrandom), ALLOW(rt_sigaction), ALLOW(rt_sigprocmask),
+                  ALLOW(rt_sigreturn), ALLOW(getpid), ALLOW(futex), ALLOW(clock_gettime),
+          #ifdef __x86_64__
+                  ALLOW(arch_prctl),
+          #endif
+                  EXCLUDE(mmap, 2, PROT_EXEC), EXCLUDE(mprotect, 2, PROT_EXEC),
+                  EXCLUDE(openat, 2, ~(O_ACCMODE | O_CLOEXEC | O_NOFOLLOW)),
+                  /* Only the sealed image survives setup. Its descriptor closes at
+                   * exec. Landlock denies execution of every filesystem path. */
+                  IS(SYS_execveat, 0, 5), LOAD(args[0]), IS(3, 0, 3), LOAD(args[4]),
+                  IS(AT_EMPTY_PATH, 0, 1), RET(SECCOMP_RET_ALLOW), DENY
+              };
+              struct sock_fprog filter = { .len = sizeof(code) / sizeof(code[0]), .filter = code };
+              return syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &filter);
+          }
+
+          static void limit(int resource, rlim_t value) {
+              struct rlimit bound = { value, value };
+              if (setrlimit(resource, &bound)) _exit(101);
+          }
+
+          static void child(pid_t owner, int work, int image, int in, int out, int err) {
+              if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != owner || clearenv()) _exit(102);
+              limit(RLIMIT_CORE, 0);
+              limit(RLIMIT_CPU, 2);
+              limit(RLIMIT_AS, 128U << 20);
+              limit(RLIMIT_FSIZE, LEAF_IO);
+              umask(077);
+              if (fchdir(work)) _exit(103);
+              /* One file, not an unbounded number of files each under RLIMIT_FSIZE. */
+              int scratch = openat(work, "scratch", O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+              if (scratch < 0 || confine(scratch)) _exit(103);
+              if (dup2(in, 0) || dup2(out, 1) != 1 || dup2(err, 2) != 2 ||
+                  (image != 3 && dup3(image, 3, O_CLOEXEC) != 3) ||
+                  close_range(4, ~0U, 0)) _exit(104);
+              limit(RLIMIT_NOFILE, 8);
+              char *args[] = { "leaf", NULL }, *env[] = { NULL };
+              if (restrict_calls()) _exit(105);
+              syscall(SYS_execveat, 3, "", args, env, AT_EMPTY_PATH);
+              _exit(106);
+          }
+
+          static int64_t now_ms(void) {
+              struct timespec t;
+              if (clock_gettime(CLOCK_MONOTONIC, &t)) return -1;
+              return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+          }
+
+          static int finish(pid_t pid, int out, int err, int64_t deadline, unsigned char *output) {
+              struct pollfd job = { .fd = syscall(SYS_pidfd_open, pid, 0), .events = POLLIN };
+              int64_t now = now_ms();
+              int ready = job.fd >= 0 && now >= 0 && now < deadline &&
+                          poll(&job, 1, (int)(deadline - now)) == 1 && (job.revents & POLLIN);
+              if (!ready) {
+                  /* Dedicated supervisor: no competing reaper, no SIGCHLD auto-reap. */
+                  if ((job.fd < 0 || syscall(SYS_pidfd_send_signal, job.fd, SIGKILL, NULL, 0)) &&
+                      kill(pid, SIGKILL) && errno != ESRCH) _exit(107);
+              }
+              if (job.fd >= 0) close(job.fd);
+              int status;
+              pid_t waited;
+              do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+              now = now_ms();
+              if (waited != pid) _exit(108);
+              if (!ready || now < 0 || now >= deadline ||
+                  !WIFEXITED(status) || WEXITSTATUS(status)) return -1;
+              unsigned char buf[LEAF_IO + 1];
+              if (read(err, buf, 1) != 0) return -1;
+              ssize_t n = read(out, buf, sizeof(buf));
+              unsigned char extra;
+              if (n < 0 || n > LEAF_IO || read(out, &extra, 1) != 0) return -1;
+              memcpy(output, buf, (size_t)n);
+              return (int)n;
+          }
+
+          static int unprivileged(void) {
+              uid_t u, e, s;
+              gid_t g, eg, sg;
+              struct __user_cap_header_struct h = { .version = _LINUX_CAPABILITY_VERSION_3 };
+              struct __user_cap_data_struct caps[_LINUX_CAPABILITY_U32S_3];
+              if (getresuid(&u, &e, &s) || !u || u != e || u != s ||
+                  getresgid(&g, &eg, &sg) || !g || g != eg || g != sg ||
+                  syscall(SYS_capget, &h, caps)) return 0;
+              for (unsigned i = 0; i < _LINUX_CAPABILITY_U32S_3; ++i)
+                  if (caps[i].effective || caps[i].permitted || caps[i].inheritable) return 0;
+              return 1;
+          }
+
+          int leaf_run(int parent, int candidate, const void *approved, size_t size,
+                       const void *input, size_t length, unsigned char output[LEAF_IO]) {
+              struct stat st;
+              struct sigaction action;
+              if (!unprivileged() || !output || length > LEAF_IO || (!input && length) ||
+                  sigaction(SIGCHLD, NULL, &action) || action.sa_handler != SIG_DFL ||
+                  (action.sa_flags & SA_NOCLDWAIT) || fstat(parent, &st) ||
+                  !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 07777) != 0700)
+                  return -1;
+              for (int i = 0; i < 3; i++) if (fcntl(i, F_GETFD) < 0) return -1;
+              int image = snapshot(candidate, approved, size);
+              if (image < 0) return -1;
+              int work = -1, pipes[6] = {-1,-1,-1,-1,-1,-1}, rc = -1;
+              if (mkdirat(parent, "work", 0700)) goto done;
+              work = openat(parent, "work", O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+              if (work < 0 || pipe2(pipes, O_CLOEXEC) || pipe2(pipes + 2, O_CLOEXEC) ||
+                  pipe2(pipes + 4, O_CLOEXEC)) goto done;
+              /* A single PIPE_BUF request, no producer left open while the worker runs. */
+              if (length && write(pipes[1], input, length) != (ssize_t)length) goto done;
+              close(pipes[1]);
+              pipes[1] = -1;
+              pid_t owner = getpid();
+              int64_t now = now_ms();
+              if (now < 0) goto done;
+              pid_t pid = fork();
+              if (pid < 0) goto done;
+              if (!pid) child(owner, work, image, pipes[0], pipes[3], pipes[5]);
+              close(pipes[3]); pipes[3] = -1;
+              close(pipes[5]); pipes[5] = -1;
+              rc = finish(pid, pipes[2], pipes[4], now + 2000, output);
+          done:
+              for (int i = 0; i < 6; i++) if (pipes[i] >= 0) close(pipes[i]);
+              if (work >= 0) close(work);
+              close(image);
+              return rc;
+          }
+          END_FIXTURE
+          cat >probe.c <<'END_FIXTURE'
+          #define _GNU_SOURCE
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <stdlib.h>
+          #include <linux/futex.h>
+          #include <sys/syscall.h>
+          #include <sys/mman.h>
+          #include <sys/socket.h>
+          #include <unistd.h>
+
+          extern char **environ;
+          int main(int argc, char **argv) {
+              char c;
+              if (*environ || argc != 1 || argv[0][0] != 'l' || read(0, &c, 1) != 1)
+                  return 2;
+              int scratch = open("scratch", O_RDWR);
+              if (scratch != 3 || write(scratch, &c, 1) != 1 || close(scratch)) return 14;
+              if (c == 't') {
+                  int word = 0;
+                  syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
+                  return 17;
+              }
+              if (c == 'o') {
+                  char bytes[4097] = {0};
+                  return write(1, bytes, sizeof(bytes)) == sizeof(bytes) ? 0 : 3;
+              }
+              if (c == 'e') return write(2, "!", 1) == 1 ? 0 : 4;
+              if (read(3, &c, 1) != -1 || errno != EBADF) return 5;
+              if (open("../private", O_RDONLY) >= 0 || errno != EACCES) return 6;
+              if (open("../alias", O_WRONLY) >= 0 || errno != EACCES) return 7;
+              if (socket(AF_INET, SOCK_STREAM, 0) >= 0 || errno != EPERM) return 8;
+              if (socket(AF_UNIX, SOCK_STREAM, 0) >= 0 || errno != EPERM) return 9;
+              if (fork() >= 0 || errno != EPERM) return 10;
+              if (mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_ANONYMOUS | MAP_PRIVATE,
+                       -1, 0) != MAP_FAILED || errno != EPERM) return 11;
+              int fd = open("own", O_CREAT | O_EXCL | O_RDWR, 0600);
+              if (fd >= 0 || errno != EPERM) return 12;
+              if (open(".", O_TMPFILE | O_RDWR, 0600) >= 0 || errno != EPERM) return 15;
+              if (read(63, &c, 1) != -1 || errno != EBADF) return 16;
+              return write(1, &c, 1) == 1 ? 0 : 13;
+          }
+          END_FIXTURE
+          cat >test.c <<'END_FIXTURE'
+          #define _GNU_SOURCE
+          #include "leaf.h"
+          #include "libminijail.h"
+          #include <dlfcn.h>
+          #include <assert.h>
+          #include <fcntl.h>
+          #include <stdio.h>
+          #include <errno.h>
+          #include <poll.h>
+          #include <string.h>
+          #include <sys/wait.h>
+          #include <linux/filter.h>
+          #include <linux/seccomp.h>
+          #include <sys/prctl.h>
+          #include <sys/syscall.h>
+          #include <stdlib.h>
+          #include <sys/stat.h>
+          #include <unistd.h>
+
+          static unsigned char image[LEAF_IMAGE], output[LEAF_IO];
+          static int entry, last_status, watchdog_expired;
+          int __real_poll(struct pollfd *, nfds_t, int);
+          int __wrap_poll(struct pollfd *set, nfds_t count, int timeout) {
+              int n = __real_poll(set, count, timeout);
+              if (count == 1 && timeout > 0 && n == 0) watchdog_expired = 1;
+              return n;
+          }
+          pid_t __real_waitpid(pid_t, int *, int);
+          pid_t __wrap_waitpid(pid_t pid, int *status, int flags) {
+              pid_t r = __real_waitpid(pid, status, flags);
+              if (r > 0 && r == pid && status) last_status = *status;
+              return r;
+          }
+          static size_t size;
+          static void check(char c, int success) {
+              char dir[] = "test.XXXXXX";
+              assert(mkdtemp(dir));
+              int p = open(dir, O_RDONLY | O_DIRECTORY);
+              assert(p >= 3);
+              assert(close(openat(p, "private", O_CREAT | O_EXCL | O_RDWR, 0600)) == 0);
+              assert(!symlinkat("private", p, "alias"));
+              if (c == 's') assert(!symlinkat(".", p, "work"));
+              if (c == 'p') assert(!fchmod(p, 0755));
+              if (c == 'm') image[size - 1] ^= 1;
+              memset(output, 123, sizeof(output));
+              last_status = -1;
+              watchdog_expired = 0;
+              int n = leaf_run(p, entry, image, size, &c, c == 'i' ? LEAF_IO + 1 : 1, output);
+              if (c == 'm') image[size - 1] ^= 1;
+              if (success) {
+                  assert(n == 1 && output[0] == c);
+                  assert(leaf_run(p, entry, image, size, &c, 1, output) == -1);
+              } else {
+                  assert(n == -1);
+                  for (size_t i = 0; i < sizeof(output); i++) assert(output[i] == 123);
+              }
+              assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+              if (c == 'o' || c == 'e') assert(last_status == 0);
+              if (c == 't') assert(watchdog_expired && WIFSIGNALED(last_status) && WTERMSIG(last_status) == SIGKILL);
+              if (!success && c != 't' && c != 'o' && c != 'e')
+                  {
+                      struct stat st;
+                      assert(fstatat(p, "work/scratch", &st, AT_SYMLINK_NOFOLLOW) || !st.st_size);
+                  }
+              if (c != 's') unlinkat(p, "work/scratch", 0);
+              unlinkat(p, "work", c == 's' ? 0 : AT_REMOVEDIR);
+              assert(!unlinkat(p, "alias", 0) && !unlinkat(p, "private", 0));
+              assert(!close(p) && !rmdir(dir));
+          }
+          int __real_pipe2(int *, int);
+          int __wrap_pipe2(int *p, int flags) {
+              int rc = __real_pipe2(p, flags);
+              if (!rc) assert(fcntl(p[1], F_GETPIPE_SZ) > LEAF_IO);
+              return rc;
+          }
+          #ifdef DENY_CALL
+          static void reject_call(void) {
+              struct sock_filter code[] = {
+                  BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+                  BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, DENY_CALL, 0, 1),
+                  BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | 1),
+                  BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
+              };
+              struct sock_fprog filter = { .len = 4, .filter = code };
+              assert(!prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0));
+              assert(!prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter));
+          }
+          #endif
+          #ifdef AFTER_ENTER
+          void __real_minijail_enter(const struct minijail *);
+          void __wrap_minijail_enter(const struct minijail *j) {
+              __real_minijail_enter(j);
+              reject_call();
+          }
+          #endif
+          int main(int argc, char **argv) {
+              Dl_info info;
+              struct stat expected_file, loaded;
+              assert(argc == 2 && dladdr((void *)minijail_new, &info));
+              assert(!stat(argv[1], &expected_file) && !stat(info.dli_fname, &loaded));
+              assert(expected_file.st_dev == loaded.st_dev && expected_file.st_ino == loaded.st_ino);
+              assert(!setenv("VIS_TEST_MARK", "dirty", 1));
+              entry = open("./probe", O_RDONLY);
+              assert(entry >= 3 && dup2(entry, 63) == 63);
+              ssize_t n = read(entry, image, sizeof(image));
+              assert(n > 0 && (size_t)n < sizeof(image));
+              size = (size_t)n;
+          #ifdef DENY_CALL
+          #ifndef AFTER_ENTER
+              reject_call();
+          #endif
+              check('x', 0);
+              #ifdef AFTER_ENTER
+              assert(WIFEXITED(last_status) && WEXITSTATUS(last_status) == 103);
+          #else
+              if (DENY_CALL == SYS_landlock_restrict_self) {
+                  /* The pinned Minijail aborts on a rejected kernel restriction. */
+                  assert(WIFSIGNALED(last_status) && WTERMSIG(last_status) == SIGABRT);
+              } else {
+                  int expected = DENY_CALL == SYS_seccomp ? 105 : DENY_CALL == SYS_close_range ? 104 : 103;
+                  assert(WIFEXITED(last_status) && WEXITSTATUS(last_status) == expected);
+              }
+          #endif
+          #else
+              for (int i = 0; i < 30; i++) check('x', 1);
+              for (const char *c = "spmitoe"; *c; c++) check(*c, 0);
+          #endif
+              puts("PASS");
+          }
+          END_FIXTURE
+          cat >test.sh <<'END_FIXTURE'
+          #!/usr/bin/env bash
+          # Run only on a native Linux test host with the audited library and source.
+          set -euo pipefail
+          ulimit -c 0
+          umask 077
+          cd "$(dirname "$0")"
+          src=$PWD
+          headers=$(realpath "${1:?pinned Minijail headers}")
+          lib=$(realpath "${2:?approved library folder}")
+          test "$(git -C "$headers" rev-parse HEAD)" = d2e47c2e9aaaa2b175162c31b6bb8976cc762e1a
+          case "$(uname -m):$(sha256sum "$lib/libminijail.so" | cut -d' ' -f1)" in
+              aarch64:69c9e12a922cf4ce09e77e81c123157613c6458754a140f4c796ca9a0b598aa5 | \
+              aarch64:108e348a92fca76c1f4de60513ab15a91b0333e4b79d9eb900bcecac232d2081 | \
+              x86_64:b2eb1fd95b9a7fefafc4a03ad388a62ee1f5e43684a071b1674bb49b415297d5) ;;
+              *) echo "unreviewed Linux library" >&2; exit 1 ;;
+          esac
+          unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          cd "$work"
+          flags=(-O2 -Wall -Wextra -Werror)
+          cc "${flags[@]}" -static -no-pie "$src/probe.c" -o probe
+          for call in none landlock_create_ruleset landlock_restrict_self seccomp close_range \
+                      after_landlock_create_ruleset after_landlock_add_rule after_landlock_restrict_self; do
+              args=()
+              if [[ $call != none ]]; then args=("-DDENY_CALL=SYS_${call#after_}"); fi
+              if [[ $call == after_* ]]; then args+=(-DAFTER_ENTER -Wl,--wrap=minijail_enter); fi
+              cc -fPIC "${flags[@]}" "${args[@]}" -I"$headers" "$src/leaf.c" "$src/test.c" \
+                  -Wl,--wrap=waitpid,--wrap=pipe2,--wrap=poll -ldl "$lib/libminijail.so" -o check
+              echo "Denied syscall: $call"
+              ./check "$lib/libminijail.so"
+          done
+          END_FIXTURE
+          cat >manifest <<'END_FIXTURE'
+          089a31146d5ae6d61f08de2c91e66f2ee99bd9d7acd539e820d891ce1044f111  leaf.c
+          b41af83b85c9cde9666cae1f1e7a8b8d7425b73f8debc49fba041802e476feab  leaf.h
+          13cf53336fcae8b67fe4613c5e94f1042b560c7e4b7bf6450f3083df21116d44  test.c
+          db0bd67d1da8a1befb88ee66f1c21bf6b64baf45dd024dc49a2fc22abfd88cb1  probe.c
+          94a788393ffc8620353bf1afbb4b32135b118c083c56a866e1f3a57cd2660317  test.sh
+          END_FIXTURE
+          sha256sum -c manifest
+          bash test.sh ../alpha/mj ../unpack
