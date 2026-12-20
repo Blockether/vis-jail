@@ -24,7 +24,9 @@ enum scenario {
     REVOKE,
     NO_SIGNAL_BEFORE,
     NO_SIGNAL_LOSS,
-    UNPUBLISHED
+    UNPUBLISHED,
+    SELF_BEFORE,
+    SELF_LOSS
 };
 static void send_byte(int fd, char b) { assert(write(fd, &b, 1) == 1); }
 static char receive(int fd) {
@@ -56,8 +58,22 @@ static int enter(void) {
     assert(!unshare(CLONE_NEWPID | CLONE_NEWNET));
     return 0;
 }
+/* PID 1 needs an explicit handler. Remain bounded even if both the
+ * supervisor and the observer disappear during a fault injection. */
+static void expired(int sig) {
+    (void)sig;
+    _exit(19);
+}
+static void arm_limit(void) {
+    struct sigaction action = {.sa_handler = expired};
+    sigset_t mask;
+    assert(!sigemptyset(&action.sa_mask) && !sigaction(SIGALRM, &action, NULL));
+    assert(!sigemptyset(&mask) && !sigaddset(&mask, SIGALRM) &&
+           !sigprocmask(SIG_UNBLOCK, &mask, NULL));
+    alarm(6);
+}
 static void worker(int control, int ack, int witness, int owner, int tree, enum scenario mode) {
-    if (mode != NO_SIGNAL_BEFORE && mode != NO_SIGNAL_LOSS)
+    if (mode < NO_SIGNAL_BEFORE)
         assert(!prctl(PR_SET_PDEATHSIG, SIGKILL));
     struct pollfd p = {owner, POLLIN, 0};
     assert(poll(&p, 1, 0) == 0);
@@ -78,9 +94,11 @@ static void worker(int control, int ack, int witness, int owner, int tree, enum 
     control = 3;
     ack = 4;
     witness = 5;
+    if (mode == SELF_BEFORE)
+        alarm(1);
     send_byte(ack, 'A');
     /* BEFORE checks only the death signal. REVOKE checks EOF separately. */
-    if ((mode == BEFORE || mode == NO_SIGNAL_BEFORE))
+    if ((mode == BEFORE || mode == NO_SIGNAL_BEFORE || mode == SELF_BEFORE))
         for (;;)
             pause();
     char c;
@@ -109,6 +127,8 @@ static void worker(int control, int ack, int witness, int owner, int tree, enum 
         close(sync[0]);
     }
     send_byte(witness, 'W');
+    if (mode == SELF_LOSS)
+        alarm(1);
     send_byte(ack, 'R');
     close(ack);
     if (mode == NORMAL)
@@ -132,6 +152,7 @@ static void supervise(enum scenario mode, int witness, int tree, int report) {
         close(ack[0]);
         close(report);
         /* The observer must know our PID before we can wait for release. */
+        arm_limit();
         char published;
         if (read(ctl[0], &published, 1) != 1 || published != 'P')
             _exit(18);
@@ -151,7 +172,7 @@ static void supervise(enum scenario mode, int witness, int tree, int report) {
     int fd = syscall(SYS_pidfd_open, job, 0);
     assert(fd >= 0);
     assert(receive(ack[0]) == 'A');
-    if ((mode == BEFORE || mode == NO_SIGNAL_BEFORE))
+    if ((mode == BEFORE || mode == NO_SIGNAL_BEFORE || mode == SELF_BEFORE))
         _exit(21);
     if (mode != REVOKE) {
         send_byte(ctl[1], 'G');
@@ -159,7 +180,7 @@ static void supervise(enum scenario mode, int witness, int tree, int report) {
     }
     close(ctl[1]);
     close(ack[0]);
-    if ((mode == LOSS || mode == NO_SIGNAL_LOSS))
+    if ((mode == LOSS || mode == NO_SIGNAL_LOSS || mode == SELF_LOSS))
         _exit(22);
     struct pollfd p = {fd, POLLIN, 0};
     if (mode == TIMEOUT)
@@ -215,7 +236,11 @@ static int run(enum scenario mode, int tree) {
         pid_t got = waitpid(job, &observed, WNOHANG);
         if (!got) {
             struct pollfd p = {syscall(SYS_pidfd_open, job, 0), POLLIN, 0};
-            if (p.fd < 0 || poll(&p, 1, mode >= NO_SIGNAL_BEFORE ? 50 : 1000) != 1 ||
+            if (p.fd < 0 ||
+                poll(&p, 1,
+                     mode >= SELF_BEFORE        ? 3000
+                     : mode >= NO_SIGNAL_BEFORE ? 50
+                                                : 1000) != 1 ||
                 !(p.revents & POLLIN)) {
                 assert(!kill(job, SIGKILL) || errno == ESRCH);
                 fallback = true;
@@ -224,19 +249,21 @@ static int run(enum scenario mode, int tree) {
                 close(p.fd);
             got = waitpid(job, &observed, 0);
         }
-        if (got == job)
+        if (got == job && mode >= SELF_BEFORE)
+            assert(WIFEXITED(observed) && WEXITSTATUS(observed) == 19);
+        else if (got == job)
             assert(WIFSIGNALED(observed) && WTERMSIG(observed) == SIGKILL);
         else
             assert(got == -1 && errno == ECHILD);
         assert((got == job) == (mode == BEFORE || mode == LOSS || mode >= NO_SIGNAL_BEFORE));
-        assert(fallback == (mode >= NO_SIGNAL_BEFORE));
+        assert(fallback == (mode == NO_SIGNAL_BEFORE || mode == NO_SIGNAL_LOSS));
     } else
         assert(!reported && WIFEXITED(status) && WEXITSTATUS(status) == 77);
     assert(WIFEXITED(status));
     int rc = WEXITSTATUS(status);
-    int expected = (mode == BEFORE || mode == NO_SIGNAL_BEFORE) ? 21
-                   : (mode == LOSS || mode == NO_SIGNAL_LOSS)   ? 22
-                                                                : 0;
+    int expected = (mode == BEFORE || mode == NO_SIGNAL_BEFORE || mode == SELF_BEFORE) ? 21
+                   : (mode == LOSS || mode == NO_SIGNAL_LOSS || mode == SELF_LOSS)     ? 22
+                                                                                       : 0;
     assert((tree && rc == 77) || rc == expected);
     int reaped = 0;
     pid_t orphan;
@@ -246,7 +273,8 @@ static int run(enum scenario mode, int tree) {
     }
     assert(orphan == -1 && errno == ECHILD);
     assert(!reaped);
-    if (rc != 77 && mode != BEFORE && mode != NO_SIGNAL_BEFORE && mode != REVOKE) {
+    if (rc != 77 && mode != BEFORE && mode != NO_SIGNAL_BEFORE && mode != SELF_BEFORE &&
+        mode != REVOKE) {
         if (tree)
             assert(receive(witness[0]) == 'D');
         assert(receive(witness[0]) == 'W');
@@ -265,7 +293,8 @@ int main(void) {
         for (int n = 0; n < 5; n++)
             for (int m = CANCEL; m <= UNPUBLISHED; m++)
                 refused += run(m, tree);
-        assert(!refused || (tree && refused == 45));
-        printf("tree=%d completed=%d refused=%d\n", tree, 45 - refused, refused);
+        refused += run(SELF_BEFORE, tree) + run(SELF_LOSS, tree);
+        assert(!refused || (tree && refused == 47));
+        printf("tree=%d completed=%d refused=%d\n", tree, 47 - refused, refused);
     }
 }

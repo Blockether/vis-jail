@@ -17,12 +17,19 @@ transfer. The second test relays bytes between two isolated loopback networks
 using sockets retained by their single owner. Both sides use the same
 port per direction; the broker checks network and socket cookies, peer,
 job and generation before reads and writes. Revocation stops both lanes.
-Only fixed test endpoints participate, not real services or a live registry.
+The single owner keeps one in-memory registry per job, with a single-use
+slot per direction. A handle selects a live entry, never a cached grant.
+The host owns the original sockets exclusively until teardown. Do not copy
+registries or reuse job IDs, epochs or connections. Revocation of one slot
+leaves the other usable. Retiring the job burns both slots. Only fixed test
+endpoints participate. No gateway identity, durable grant store or real
+service is connected.
 
 The lifetime fixture uses a single-threaded supervisor, a release pipe,
 parent death signal and pidfds. A separate observer reaps orphans and
 checks pipe EOF. With death signals omitted before and after release,
-the observer must kill and reap the adopted worker itself. The PID namespace case adds a descendant in another
+the observer must kill and reap the adopted worker itself. Two more cases withhold observer intervention and require the worker to
+exit on its own timer, including when it is PID 1. The PID namespace case adds a descendant in another
 session. Without namespaces only a fixed non-forking worker runs. Ubuntu
 must reject tree setup. The trusted worker never changes credentials,
 clears its death signal or runs guest code. The tests do not qualify

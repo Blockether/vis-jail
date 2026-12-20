@@ -424,59 +424,139 @@ static bool authorized(const struct bridge *bridge, const struct authorization *
            bridge->reply.source == a->destination.permit.client &&
            bridge->reply.sink == a->origin.permit.server;
 }
-/* Single owner: registry changes and each nonblocking step are serialized. */
-static bool step(struct bridge *bridge, const struct authorization *a, bool reply, bool send_now) {
-    struct route *r = reply ? &bridge->reply : &bridge->forward;
-    if (authorized(bridge, a) && (send_now ? deliver(r, a->live) : collect(r, a->live)))
+/* One non-copyable registry per authenticated job. All calls on its owner
+ * thread, including revocation. Handles never carry an authorization snapshot. */
+struct handle {
+    uint64_t job, peer, epoch;
+    unsigned dir;
+};
+struct entry {
+    struct authorization grant;
+    struct bridge bridge;
+    bool used;
+};
+struct registry {
+    uint64_t job, epoch, host_net, guest_net;
+    struct entry slots[2];
+    bool retired;
+};
+static void invalidate(struct entry *e) {
+    if (!e->used || e->bridge.dead)
+        return;
+    e->grant.enabled = false;
+    e->bridge.dead = true;
+    stop(&e->bridge.forward);
+    stop(&e->bridge.reply);
+}
+static void retire(struct registry *r) {
+    r->retired = true;
+    for (unsigned i = 0; i < 2; i++)
+        invalidate(&r->slots[i]);
+}
+static bool conflict(struct link_pin a, struct link_pin b) {
+    struct permit x = a.permit, y = b.permit;
+    return x.port == y.port || x.listener == y.listener || x.client == y.client ||
+           x.server == y.server || x.client == y.server || x.server == y.client;
+}
+/* The host supplies both exclusive, connected legs. Retain the original
+ * sockets until retirement; pin separate close-on-exec relay descriptors. */
+static bool enroll(struct registry *r, struct authorization grant, struct leg from, struct leg to) {
+    struct binding b = grant.live;
+    if (r->retired || !grant.enabled || !r->job || !r->epoch || b.job != r->job ||
+        b.epoch != r->epoch || !b.peer || (b.dir != PROXY && b.dir != INBOUND))
+        return false;
+    if (!r->host_net || !r->guest_net || r->host_net == r->guest_net ||
+        grant.origin.net != (b.dir == PROXY ? r->guest_net : r->host_net) ||
+        grant.destination.net != (b.dir == PROXY ? r->host_net : r->guest_net))
+        return false;
+    struct entry *e = &r->slots[b.dir - PROXY];
+    if (e->used)
+        return false;
+    for (unsigned i = 0; i < 2; i++) {
+        const struct entry *old = &r->slots[i];
+        if (!old->used)
+            continue;
+        if (conflict(old->grant.origin, grant.origin) ||
+            conflict(old->grant.origin, grant.destination) ||
+            conflict(old->grant.destination, grant.origin) ||
+            conflict(old->grant.destination, grant.destination))
+            return false;
+    }
+    struct bridge bridge = {from, to, lane(b, from.server, to.client),
+                            lane(b, to.client, from.server), false};
+    if (!authorized(&bridge, &grant)) {
+        stop(&bridge.forward);
+        stop(&bridge.reply);
+        return false;
+    }
+    *e = (struct entry){grant, bridge, true};
+    return true;
+}
+static struct entry *lookup(struct registry *r, struct handle h) {
+    if (r->retired || r->job != h.job || r->epoch != h.epoch ||
+        (h.dir != PROXY && h.dir != INBOUND))
+        return NULL;
+    struct entry *e = &r->slots[h.dir - PROXY];
+    if (!e->used || e->grant.live.peer != h.peer || !e->grant.enabled)
+        return NULL;
+    if (!authorized(&e->bridge, &e->grant)) {
+        invalidate(e);
+        return NULL;
+    }
+    return e;
+}
+static bool step(struct registry *r, struct handle h, bool reply, bool send_now) {
+    struct entry *e = lookup(r, h);
+    if (!e)
+        return false;
+    struct route *lane = reply ? &e->bridge.reply : &e->bridge.forward;
+    if (send_now ? deliver(lane, e->grant.live) : collect(lane, e->grant.live))
         return true;
-    bridge->dead = true;
-    stop(&bridge->forward);
-    stop(&bridge->reply);
+    invalidate(e);
     return false;
 }
-static void roundtrip(struct leg source, struct leg target, unsigned dir, struct link_pin origin,
-                      struct link_pin destination) {
-    struct binding b = {11, 12, 13, dir};
-    struct authorization registry = {b, origin, destination, true};
-    struct bridge bridge = {source, target, lane(b, source.server, target.client),
-                            lane(b, target.client, source.server), false};
-    assert(authorized(&bridge, &registry));
-    struct authorization bad = registry;
-    bad.destination = registry.origin;
-    assert(!authorized(&bridge, &bad));
-    bad = registry;
-    bad.destination.permit.listener = registry.origin.permit.listener;
-    assert(!authorized(&bridge, &bad));
-    bad = registry;
-    bad.live.peer++;
-    assert(!authorized(&bridge, &bad));
-    bad = registry;
-    bad.live.dir = dir == INBOUND ? PROXY : INBOUND;
-    assert(!authorized(&bridge, &bad));
-    int sender = source.client, receiver = target.server;
+static bool revoke_route(struct registry *r, struct handle h) {
+    struct entry *e = lookup(r, h);
+    if (!e)
+        return false;
+    invalidate(e);
+    return true;
+}
+static void roundtrip(struct registry *r, struct handle h, int sender, int receiver) {
+    struct handle bad = h;
+    bad.job++;
+    assert(!step(r, bad, false, false));
+    bad = h;
+    bad.epoch++;
+    assert(!step(r, bad, false, false));
+    bad = h;
+    bad.peer++;
+    assert(!revoke_route(r, bad));
+    bad = h;
+    bad.dir = IPC;
+    assert(!lookup(r, bad));
     for (int reply = 0; reply < 2; reply++) {
         char data = 'a' + reply, got;
         assert(write(sender, &data, 1) == 1);
-        assert(step(&bridge, &registry, reply, false) && step(&bridge, &registry, reply, true));
+        assert(step(r, h, reply, false));
+        bad = h;
+        bad.peer++;
+        assert(!step(r, bad, reply, true));
+        assert(step(r, h, reply, true));
         assert(read(receiver, &got, 1) == 1 && data == got);
         int tmp = sender;
         sender = receiver;
         receiver = tmp;
     }
     assert(write(sender, "x", 1) == 1 && write(receiver, "y", 1) == 1);
-    assert(step(&bridge, &registry, false, false) && step(&bridge, &registry, true, false));
-    if (dir == PROXY)
-        registry.enabled = false;
-    else
-        registry.live.epoch++;
-    assert(!step(&bridge, &registry, false, true));
-    assert(bridge.dead && bridge.forward.dead && bridge.reply.dead && !bridge.forward.count &&
-           !bridge.reply.count);
-    registry.enabled = true;
-    registry.live = b;
-    assert(write(sender, "z", 1) == 1);
-    assert(!step(&bridge, &registry, false, false));
-    assert(!step(&bridge, &registry, true, true));
+    assert(step(r, h, false, false) && step(r, h, true, false));
+}
+static void discarded(struct registry *r, struct handle h, int sender, int receiver) {
+    struct entry *e = &r->slots[h.dir - PROXY];
+    assert(!lookup(r, h) && !step(r, h, false, true) && !step(r, h, true, true));
+    assert(e->bridge.dead && e->bridge.forward.dead && e->bridge.reply.dead &&
+           !e->bridge.forward.count && !e->bridge.reply.count);
+    assert(write(sender, "z", 1) == 1 && !step(r, h, false, false));
     char ch;
     assert(recv(receiver, &ch, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
     assert(recv(sender, &ch, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
@@ -503,8 +583,43 @@ static void cross_networks(void) {
                guest_listener = connect_local(p.inbound.port);
     assert(pinned(service, host_service, px) && pinned(caller, host_caller, in));
     assert(!pinned(guest_proxy, host_service, px) && !pinned(guest_listener, host_caller, in));
-    roundtrip(guest_proxy, service, PROXY, register_leg(guest_proxy, px), host_service);
-    roundtrip(caller, guest_listener, INBOUND, host_caller, register_leg(guest_listener, in));
+    struct registry registry = {.job = px.job,
+                                .epoch = px.epoch,
+                                .host_net = host_service.net,
+                                .guest_net = net_id(guest_proxy.listener)};
+    struct handle outgoing = {px.job, px.peer, px.epoch, PROXY},
+                  incoming = {in.job, in.peer, in.epoch, INBOUND};
+    struct authorization proxy = {px, register_leg(guest_proxy, px), host_service, true};
+    struct authorization inbound = {in, host_caller, register_leg(guest_listener, in), true};
+    struct authorization bad = {px, host_service, proxy.origin, true};
+    assert(!enroll(&registry, bad, service, guest_proxy));
+    bad = proxy;
+    bad.destination = bad.origin;
+    assert(!enroll(&registry, bad, guest_proxy, service));
+    bad = proxy;
+    bad.live.peer++;
+    assert(!enroll(&registry, bad, guest_proxy, service));
+    bad = proxy;
+    bad.live.epoch++;
+    assert(!enroll(&registry, bad, guest_proxy, service));
+    bad = proxy;
+    bad.destination.permit.listener = bad.origin.permit.listener;
+    assert(!enroll(&registry, bad, guest_proxy, service));
+    assert(!lookup(&registry, outgoing) && !lookup(&registry, incoming));
+    assert(enroll(&registry, proxy, guest_proxy, service));
+    assert(!enroll(&registry, proxy, guest_proxy, service));
+    bad =
+        (struct authorization){in, register_leg(service, in), register_leg(guest_proxy, in), true};
+    assert(!enroll(&registry, bad, service, guest_proxy));
+    assert(enroll(&registry, inbound, caller, guest_listener));
+    roundtrip(&registry, outgoing, guest_proxy.client, service.server);
+    assert(revoke_route(&registry, outgoing) && !revoke_route(&registry, outgoing));
+    assert(!enroll(&registry, proxy, guest_proxy, service));
+    discarded(&registry, outgoing, guest_proxy.client, service.server);
+    roundtrip(&registry, incoming, caller.client, guest_listener.server);
+    retire(&registry);
+    discarded(&registry, incoming, caller.client, guest_listener.server);
+    assert(!enroll(&registry, inbound, caller, guest_listener));
     drop_leg(guest_proxy);
     drop_leg(service);
     drop_leg(guest_listener);
