@@ -13,11 +13,16 @@ directory, verifies the same-process peer and removes the path. Only the
 single-threaded fixture owns the four endpoints and supplies the binding.
 The authorization check and nonblocking send are serialized. Revocation
 discards queued bytes, not bytes already accepted by the kernel. No handle
-transfer. This is not a cross-namespace relay or real peer registry.
+transfer. The second test relays bytes between two isolated loopback networks
+using sockets retained by their single owner. Both sides use the same
+port per direction; the broker checks network and socket cookies, peer,
+job and generation before reads and writes. Revocation stops both lanes.
+Only fixed test endpoints participate, not real services or a live registry.
 
 The lifetime fixture uses a single-threaded supervisor, a release pipe,
 parent death signal and pidfds. A separate observer reaps orphans and
-checks pipe EOF. The PID namespace case adds a descendant in another
+checks pipe EOF. With death signals omitted before and after release,
+the observer must kill and reap the adopted worker itself. The PID namespace case adds a descendant in another
 session. Without namespaces only a fixed non-forking worker runs. Ubuntu
 must reject tree setup. The trusted worker never changes credentials,
 clears its death signal or runs guest code. The tests do not qualify

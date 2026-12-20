@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <errno.h>
+#include <stdbool.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sched.h>
@@ -14,7 +15,17 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-enum scenario { CANCEL, TIMEOUT, LOSS, BEFORE, NORMAL, REVOKE };
+enum scenario {
+    CANCEL,
+    TIMEOUT,
+    LOSS,
+    BEFORE,
+    NORMAL,
+    REVOKE,
+    NO_SIGNAL_BEFORE,
+    NO_SIGNAL_LOSS,
+    UNPUBLISHED
+};
 static void send_byte(int fd, char b) { assert(write(fd, &b, 1) == 1); }
 static char receive(int fd) {
     char c;
@@ -46,7 +57,8 @@ static int enter(void) {
     return 0;
 }
 static void worker(int control, int ack, int witness, int owner, int tree, enum scenario mode) {
-    assert(!prctl(PR_SET_PDEATHSIG, SIGKILL));
+    if (mode != NO_SIGNAL_BEFORE && mode != NO_SIGNAL_LOSS)
+        assert(!prctl(PR_SET_PDEATHSIG, SIGKILL));
     struct pollfd p = {owner, POLLIN, 0};
     assert(poll(&p, 1, 0) == 0);
     close(owner);
@@ -68,7 +80,7 @@ static void worker(int control, int ack, int witness, int owner, int tree, enum 
     witness = 5;
     send_byte(ack, 'A');
     /* BEFORE checks only the death signal. REVOKE checks EOF separately. */
-    if (mode == BEFORE)
+    if ((mode == BEFORE || mode == NO_SIGNAL_BEFORE))
         for (;;)
             pause();
     char c;
@@ -104,7 +116,7 @@ static void worker(int control, int ack, int witness, int owner, int tree, enum 
     for (;;)
         pause();
 }
-static void supervise(enum scenario mode, int witness, int tree) {
+static void supervise(enum scenario mode, int witness, int tree, int report) {
     alarm(4);
     if (tree && enter())
         _exit(77);
@@ -118,9 +130,19 @@ static void supervise(enum scenario mode, int witness, int tree) {
     if (!job) {
         close(ctl[1]);
         close(ack[0]);
+        close(report);
+        /* The observer must know our PID before we can wait for release. */
+        char published;
+        if (read(ctl[0], &published, 1) != 1 || published != 'P')
+            _exit(18);
         worker(ctl[0], ack[1], witness, owner, tree, mode);
         _exit(99);
     }
+    if (mode == UNPUBLISHED)
+        _exit(23);
+    assert(write(report, &job, sizeof job) == sizeof job);
+    close(report);
+    send_byte(ctl[1], 'P');
     close(99);
     close(owner);
     close(ctl[0]);
@@ -129,7 +151,7 @@ static void supervise(enum scenario mode, int witness, int tree) {
     int fd = syscall(SYS_pidfd_open, job, 0);
     assert(fd >= 0);
     assert(receive(ack[0]) == 'A');
-    if (mode == BEFORE)
+    if ((mode == BEFORE || mode == NO_SIGNAL_BEFORE))
         _exit(21);
     if (mode != REVOKE) {
         send_byte(ctl[1], 'G');
@@ -137,7 +159,7 @@ static void supervise(enum scenario mode, int witness, int tree) {
     }
     close(ctl[1]);
     close(ack[0]);
-    if (mode == LOSS)
+    if ((mode == LOSS || mode == NO_SIGNAL_LOSS))
         _exit(22);
     struct pollfd p = {fd, POLLIN, 0};
     if (mode == TIMEOUT)
@@ -156,19 +178,65 @@ static void supervise(enum scenario mode, int witness, int tree) {
     _exit(0);
 }
 static int run(enum scenario mode, int tree) {
+    int report[2];
+    assert(!pipe2(report, O_CLOEXEC));
     int witness[2];
     assert(!pipe(witness));
     pid_t host = fork();
     assert(host >= 0);
     if (!host) {
         close(witness[0]);
-        supervise(mode, witness[1], tree);
+        close(report[0]);
+        supervise(mode, witness[1], tree, report[1]);
     }
+    close(report[1]);
     close(witness[1]);
     int status;
-    assert(waitpid(host, &status, 0) == host && WIFEXITED(status));
+    assert(waitpid(host, &status, 0) == host);
+    pid_t job = -1;
+    ssize_t reported = read(report[0], &job, sizeof job);
+    close(report[0]);
+    if (mode == UNPUBLISHED && WIFEXITED(status) && WEXITSTATUS(status) == 23) {
+        assert(!reported);
+        int child_status;
+        assert(waitpid(-1, &child_status, 0) > 0 && WIFEXITED(child_status) &&
+               WEXITSTATUS(child_status) == 18);
+        assert(waitpid(-1, &child_status, 0) == -1 && errno == ECHILD);
+        char ch;
+        assert(read(witness[0], &ch, 1) == 0);
+        close(witness[0]);
+        return 0;
+    }
+    bool fallback = false;
+    if (reported == sizeof job) {
+        /* Only an adopted, unreaped child can be targeted. The observer
+         * is single threaded and never waits concurrently. */
+        int observed;
+        pid_t got = waitpid(job, &observed, WNOHANG);
+        if (!got) {
+            struct pollfd p = {syscall(SYS_pidfd_open, job, 0), POLLIN, 0};
+            if (p.fd < 0 || poll(&p, 1, mode >= NO_SIGNAL_BEFORE ? 50 : 1000) != 1 ||
+                !(p.revents & POLLIN)) {
+                assert(!kill(job, SIGKILL) || errno == ESRCH);
+                fallback = true;
+            }
+            if (p.fd >= 0)
+                close(p.fd);
+            got = waitpid(job, &observed, 0);
+        }
+        if (got == job)
+            assert(WIFSIGNALED(observed) && WTERMSIG(observed) == SIGKILL);
+        else
+            assert(got == -1 && errno == ECHILD);
+        assert((got == job) == (mode == BEFORE || mode == LOSS || mode >= NO_SIGNAL_BEFORE));
+        assert(fallback == (mode >= NO_SIGNAL_BEFORE));
+    } else
+        assert(!reported && WIFEXITED(status) && WEXITSTATUS(status) == 77);
+    assert(WIFEXITED(status));
     int rc = WEXITSTATUS(status);
-    int expected = mode == BEFORE ? 21 : mode == LOSS ? 22 : 0;
+    int expected = (mode == BEFORE || mode == NO_SIGNAL_BEFORE) ? 21
+                   : (mode == LOSS || mode == NO_SIGNAL_LOSS)   ? 22
+                                                                : 0;
     assert((tree && rc == 77) || rc == expected);
     int reaped = 0;
     pid_t orphan;
@@ -177,8 +245,8 @@ static int run(enum scenario mode, int tree) {
         reaped++;
     }
     assert(orphan == -1 && errno == ECHILD);
-    assert(reaped == ((rc == 21 || rc == 22) ? 1 : 0));
-    if (rc != 77 && mode != BEFORE && mode != REVOKE) {
+    assert(!reaped);
+    if (rc != 77 && mode != BEFORE && mode != NO_SIGNAL_BEFORE && mode != REVOKE) {
         if (tree)
             assert(receive(witness[0]) == 'D');
         assert(receive(witness[0]) == 'W');
@@ -195,9 +263,9 @@ int main(void) {
     for (int tree = 0; tree <= 1; tree++) {
         int refused = 0;
         for (int n = 0; n < 5; n++)
-            for (int m = CANCEL; m <= REVOKE; m++)
+            for (int m = CANCEL; m <= UNPUBLISHED; m++)
                 refused += run(m, tree);
-        assert(!refused || (tree && refused == 30));
-        printf("tree=%d completed=%d refused=%d\n", tree, 30 - refused, refused);
+        assert(!refused || (tree && refused == 45));
+        printf("tree=%d completed=%d refused=%d\n", tree, 45 - refused, refused);
     }
 }

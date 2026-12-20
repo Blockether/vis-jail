@@ -48,7 +48,8 @@ static int enter(void) {
 
 enum direction { PROXY = 1, INBOUND, IPC };
 struct permit {
-    unsigned job, peer, epoch, dir;
+    uint64_t job, peer, epoch;
+    unsigned dir;
     unsigned short port;
     uint64_t listener, client, server;
 };
@@ -64,7 +65,7 @@ static int address(int fd, bool peer, struct sockaddr_in *a) {
     return !rc && n == sizeof *a && a->sin_family == AF_INET &&
            a->sin_addr.s_addr == htonl(INADDR_LOOPBACK) && a->sin_port;
 }
-static bool match(struct permit grant, unsigned job, unsigned peer, unsigned epoch, unsigned dir,
+static bool match(struct permit grant, uint64_t job, uint64_t peer, uint64_t epoch, unsigned dir,
                   int listener, int client, int server) {
     if (!job || !peer || !epoch || job != grant.job || peer != grant.peer || epoch != grant.epoch ||
         dir != grant.dir)
@@ -344,6 +345,172 @@ static void matrix(void) {
     }
 }
 
+/* An endpoint is a complete TCP connection made by the trusted fixture.
+ * It retains both ends for independent peer checks, never guest handles. */
+struct leg {
+    int listener, client, server;
+};
+struct link_pin {
+    uint64_t net;
+    struct permit permit;
+};
+struct authorization {
+    struct binding live;
+    struct link_pin origin, destination;
+    bool enabled;
+};
+struct bridge {
+    struct leg origin, destination;
+    struct route forward, reply;
+    bool dead;
+};
+
+static uint64_t net_id(int fd) {
+    uint64_t id = 0;
+    socklen_t n = sizeof id;
+    return !getsockopt(fd, SOL_SOCKET, SO_NETNS_COOKIE, &id, &n) && n == sizeof id ? id : 0;
+}
+static void loopback(void) {
+    int fd = tcp();
+    struct ifreq ifr = {.ifr_name = "lo"};
+    assert(!ioctl(fd, SIOCGIFFLAGS, &ifr));
+    ifr.ifr_flags |= IFF_UP;
+    assert(!ioctl(fd, SIOCSIFFLAGS, &ifr));
+    close(fd);
+}
+static struct leg connect_local(unsigned port) {
+    struct sockaddr_in addr = {
+        .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = htons(port)};
+    struct leg leg = {.listener = tcp(), .client = tcp()};
+    assert(!bind(leg.listener, (struct sockaddr *)&addr, sizeof addr));
+    assert(!listen(leg.listener, 1) && address(leg.listener, false, &addr));
+    assert(!connect(leg.client, (struct sockaddr *)&addr, sizeof addr));
+    leg.server = accept4(leg.listener, NULL, NULL, SOCK_CLOEXEC);
+    assert(leg.server >= 0);
+    return leg;
+}
+static struct link_pin register_leg(struct leg leg, struct binding b) {
+    struct sockaddr_in a;
+    assert(address(leg.listener, false, &a));
+    return (struct link_pin){net_id(leg.listener),
+                             {b.job, b.peer, b.epoch, b.dir, ntohs(a.sin_port),
+                              cookie(leg.listener), cookie(leg.client), cookie(leg.server)}};
+}
+static bool pinned(struct leg leg, struct link_pin pin, struct binding live) {
+    int listening = 0;
+    socklen_t n = sizeof listening;
+    return pin.net && pin.net == net_id(leg.listener) && pin.net == net_id(leg.client) &&
+           pin.net == net_id(leg.server) &&
+           !getsockopt(leg.listener, SOL_SOCKET, SO_ACCEPTCONN, &listening, &n) && listening == 1 &&
+           match(pin.permit, live.job, live.peer, live.epoch, live.dir, leg.listener, leg.client,
+                 leg.server);
+}
+static struct route lane(struct binding b, int from, int to) {
+    return (struct route){.approved = b,
+                          .from = fcntl(from, F_DUPFD_CLOEXEC, 10),
+                          .to = fcntl(to, F_DUPFD_CLOEXEC, 10),
+                          .source = cookie(from),
+                          .sink = cookie(to)};
+}
+static bool authorized(const struct bridge *bridge, const struct authorization *a) {
+    return !bridge->dead && a->enabled && a->origin.net != a->destination.net &&
+           (a->live.dir == PROXY || a->live.dir == INBOUND) &&
+           a->origin.permit.port == a->destination.permit.port &&
+           pinned(bridge->origin, a->origin, a->live) &&
+           pinned(bridge->destination, a->destination, a->live) &&
+           active(&bridge->forward, a->live) && active(&bridge->reply, a->live) &&
+           bridge->forward.source == a->origin.permit.server &&
+           bridge->forward.sink == a->destination.permit.client &&
+           bridge->reply.source == a->destination.permit.client &&
+           bridge->reply.sink == a->origin.permit.server;
+}
+/* Single owner: registry changes and each nonblocking step are serialized. */
+static bool step(struct bridge *bridge, const struct authorization *a, bool reply, bool send_now) {
+    struct route *r = reply ? &bridge->reply : &bridge->forward;
+    if (authorized(bridge, a) && (send_now ? deliver(r, a->live) : collect(r, a->live)))
+        return true;
+    bridge->dead = true;
+    stop(&bridge->forward);
+    stop(&bridge->reply);
+    return false;
+}
+static void roundtrip(struct leg source, struct leg target, unsigned dir, struct link_pin origin,
+                      struct link_pin destination) {
+    struct binding b = {11, 12, 13, dir};
+    struct authorization registry = {b, origin, destination, true};
+    struct bridge bridge = {source, target, lane(b, source.server, target.client),
+                            lane(b, target.client, source.server), false};
+    assert(authorized(&bridge, &registry));
+    struct authorization bad = registry;
+    bad.destination = registry.origin;
+    assert(!authorized(&bridge, &bad));
+    bad = registry;
+    bad.destination.permit.listener = registry.origin.permit.listener;
+    assert(!authorized(&bridge, &bad));
+    bad = registry;
+    bad.live.peer++;
+    assert(!authorized(&bridge, &bad));
+    bad = registry;
+    bad.live.dir = dir == INBOUND ? PROXY : INBOUND;
+    assert(!authorized(&bridge, &bad));
+    int sender = source.client, receiver = target.server;
+    for (int reply = 0; reply < 2; reply++) {
+        char data = 'a' + reply, got;
+        assert(write(sender, &data, 1) == 1);
+        assert(step(&bridge, &registry, reply, false) && step(&bridge, &registry, reply, true));
+        assert(read(receiver, &got, 1) == 1 && data == got);
+        int tmp = sender;
+        sender = receiver;
+        receiver = tmp;
+    }
+    assert(write(sender, "x", 1) == 1 && write(receiver, "y", 1) == 1);
+    assert(step(&bridge, &registry, false, false) && step(&bridge, &registry, true, false));
+    if (dir == PROXY)
+        registry.enabled = false;
+    else
+        registry.live.epoch++;
+    assert(!step(&bridge, &registry, false, true));
+    assert(bridge.dead && bridge.forward.dead && bridge.reply.dead && !bridge.forward.count &&
+           !bridge.reply.count);
+    registry.enabled = true;
+    registry.live = b;
+    assert(write(sender, "z", 1) == 1);
+    assert(!step(&bridge, &registry, false, false));
+    assert(!step(&bridge, &registry, true, true));
+    char ch;
+    assert(recv(receiver, &ch, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+    assert(recv(sender, &ch, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+}
+static void drop_leg(struct leg l) {
+    close(l.listener);
+    close(l.client);
+    close(l.server);
+}
+static void cross_networks(void) {
+    /* Host-side stand-in: already in a private loopback-only namespace. */
+    struct leg service = connect_local(0), caller = connect_local(0);
+    struct binding px = {11, 12, 13, PROXY}, in = {11, 12, 13, INBOUND};
+    struct link_pin host_service = register_leg(service, px),
+                    host_caller = register_leg(caller, in);
+    struct policy p = {.network = BRIDGE,
+                       .private_net = true,
+                       .proxy = {host_service.permit.port, px.peer, host_service.permit.listener},
+                       .inbound = {host_caller.permit.port, in.peer, host_caller.permit.listener}};
+    assert(supported(p));
+    assert(!unshare(CLONE_NEWNET));
+    loopback();
+    struct leg guest_proxy = connect_local(p.proxy.port),
+               guest_listener = connect_local(p.inbound.port);
+    assert(pinned(service, host_service, px) && pinned(caller, host_caller, in));
+    assert(!pinned(guest_proxy, host_service, px) && !pinned(guest_listener, host_caller, in));
+    roundtrip(guest_proxy, service, PROXY, register_leg(guest_proxy, px), host_service);
+    roundtrip(caller, guest_listener, INBOUND, host_caller, register_leg(guest_listener, in));
+    drop_leg(guest_proxy);
+    drop_leg(service);
+    drop_leg(guest_listener);
+    drop_leg(caller);
+}
+
 int main(void) {
     matrix();
     assert(getuid() && getgid());
@@ -359,13 +526,11 @@ int main(void) {
     puts("unix: ok");
     if (enter()) {
         puts("private TCP: refused");
+        puts("cross-net: refused");
         return 0;
     }
     int l = tcp();
-    struct ifreq ifr = {.ifr_name = "lo"};
-    assert(!ioctl(l, SIOCGIFFLAGS, &ifr));
-    ifr.ifr_flags |= IFF_UP;
-    assert(!ioctl(l, SIOCSIFFLAGS, &ifr));
+    loopback();
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     assert(!bind(l, (struct sockaddr *)&addr, sizeof addr) && !listen(l, 2) &&
            address(l, false, &addr));
@@ -385,5 +550,9 @@ int main(void) {
         assert(supported(actual));
         exercise(d, l, c, s, l2, ntohs(addr.sin_port));
     }
+    close(l2);
+    close(l);
+    cross_networks();
     puts("private TCP: ok");
+    puts("cross-net: ok");
 }
