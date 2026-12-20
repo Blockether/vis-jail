@@ -1,123 +1,171 @@
-name: Build and test
-
-on:
-  pull_request:
-  push:
-    branches: [main]
-    tags: ['v*']
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
+name: Native Minijail audit
+on: workflow_dispatch
+permissions: {}
 jobs:
-  unix:
-    name: ${{ matrix.platform }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: darwin-arm64
-            runner: macos-15
-          - platform: darwin-x64
-            runner: macos-15-intel
-          - platform: linux-arm64
-            runner: ubuntu-22.04-arm
-          - platform: linux-x64
-            runner: ubuntu-22.04
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
-    env:
-      PLATFORM: ${{ matrix.platform }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Linux build tools
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential curl meson ninja-build pkg-config binutils xz-utils
-      - name: Build and archive
-        run: |
-          make
-          bash archive.sh
-      - name: Test the extracted archive
-        run: |
-          mkdir build/extracted
-          tar -xzf "dist/vis-jail-$PLATFORM.tar.gz" -C build/extracted
-          make test-artifact ARTIFACT_DIRECTORY=build/extracted
-      - uses: actions/upload-artifact@v4
-        with:
-          name: vis-jail-${{ matrix.platform }}
-          path: dist/vis-jail-${{ matrix.platform }}.tar.gz
-          if-no-files-found: error
-
-  windows:
-    name: ${{ matrix.platform }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: windows-x64
-            runner: windows-2022
-            arch: amd64
-            tools: Microsoft.VisualStudio.Component.VC.Tools.x86.x64
-          - platform: windows-arm64
-            runner: windows-11-arm
-            arch: arm64
-            tools: Microsoft.VisualStudio.Component.VC.Tools.ARM64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
-    env:
-      PLATFORM: ${{ matrix.platform }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build, archive and test
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-          $vs = & $vswhere -latest -products '*' -requires '${{ matrix.tools }}' -property installationPath
-          & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch ${{ matrix.arch }} -HostArch ${{ matrix.arch }} -SkipAutomaticLocation
-          ./build.ps1
-          $deps = & dumpbin.exe /nologo /dependents build/visjail.dll
-          if ($deps -match 'VCRUNTIME|MSVCP|ucrtbase|api-ms-win-crt') { throw 'Unexpected dynamic CRT' }
-          $null = New-Item -ItemType Directory dist
-          $files = @('LICENSE', 'README.md', 'visjail.h', 'build/visjail.dll', 'build/visjail.lib', 'build/visjail-ui.exe')
-          Compress-Archive -Path $files -DestinationPath "dist/vis-jail-$env:PLATFORM.zip"
-          Expand-Archive -LiteralPath "dist/vis-jail-$env:PLATFORM.zip" -DestinationPath build/extracted
-          ./test.ps1 -SkipBuild -ArtifactDirectory build/extracted
-      - uses: actions/upload-artifact@v4
-        with:
-          name: vis-jail-${{ matrix.platform }}
-          path: dist/vis-jail-${{ matrix.platform }}.zip
-          if-no-files-found: error
-
-  release:
-    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
-    needs: [unix, windows]
+  audit:
+    if: github.actor == 'enajski' && github.ref == 'refs/heads/audit/minijail-x64-6aad8bf5'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
+    timeout-minutes: 12
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: release-assets
-          merge-multiple: true
-      - name: Publish the verified archives
-        working-directory: release-assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+      - name: Compare reproducible libraries and test extracted package
+        shell: bash
         run: |
-          archives=(
-            vis-jail-darwin-arm64.tar.gz
-            vis-jail-darwin-x64.tar.gz
-            vis-jail-linux-arm64.tar.gz
-            vis-jail-linux-x64.tar.gz
-            vis-jail-windows-x64.zip
-            vis-jail-windows-arm64.zip
-          )
-          sha256sum "${archives[@]}" > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "${archives[@]}" SHA256SUMS
+          # Step: Verify pinned Linux build inputs
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          test "$(uname -m)" = x86_64
+          test "$(id -u)" != 0
+          uname -srmo
+          dpkg-query -W gcc libc6-dev linux-libc-dev binutils
+          d=$(mktemp -d "$RUNNER_TEMP/minijail.XXXXXXXX")
+          cd "$d"
+          src="$d/libcap-2.75.tar.xz"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 -o "$src" https://cdn.kernel.org/pub/linux/libs/security/linux-privs/libcap2/libcap-2.75.tar.xz
+          echo "de4e7e064c9ba451d5234dd46e897d7c71c96a9ebf9a0c445bc04f4742d83632  $src" | sha256sum -c -
+          git init -q src
+          cd src
+          git fetch -q --depth=1 https://github.com/google/minijail.git refs/tags/linux-v2026.05.18
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = d2e47c2e9aaaa2b175162c31b6bb8976cc762e1a
+          git checkout -q --detach d2e47c2e9aaaa2b175162c31b6bb8976cc762e1a
+          git fsck --no-dangling
+          export LC_ALL=C SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) TZ=UTC; for n in alpha beta; do
+           r="$d/$n"; mkdir "$r"; tar -xJf "$src" -C "$r"; cap="$r/libcap-2.75/libcap"; make -C "$cap" -j2 CC=cc BUILD_CC=cc CFLAGS="-O2 -fPIC" PAM_CAP=no GOLANG=no DYNAMIC=no lib=lib >"$r/cap.log" 2>&1 || { tail "$r/cap.log"; exit 1; }
+           git clone -q --no-hardlinks --no-checkout "$d/src" "$r/mj"; cd "$r/mj"; git checkout -q --detach d2e47c2e9aaaa2b175162c31b6bb8976cc762e1a; export CPATH="$cap/include" LIBRARY_PATH="$r"; cp "$cap/libcap.a" "$r/"; for f in libminijail.so libminijailpreload.so minijail0; do kind=CC_LIBRARY; if [ "$f" = minijail0 ];then kind=CC_BINARY;fi; make -j2 CC="cc -ffile-prefix-map=$r=/build" LIBDIR=/usr/lib/vis LDFLAGS="-L$r -Wl,-Map,$r/$f.map" "$kind($f)" >"$r/$f.log" 2>&1 || { tail "$r/$f.log"; exit 1; }; strip -o "$r/$f" "$f"; done; done; cd "$d"; for f in libminijail.so libminijailpreload.so minijail0 mj/libconstants.gen.c mj/libsyscalls.gen.c libcap-2.75/libcap/cap_names.h; do cmp alpha/$f beta/$f; sha256sum alpha/$f; done
+          cd "$d/src"
+          export LC_ALL=C; epoch=$(git log -1 --format=%ct); cd ..; for n in alpha beta;do (cd "$n"; mkdir -p pkg/licenses; install -m755 libminijail.so pkg/; cp mj/LICENSE pkg/licenses/minijail-LICENSE; cp mj/NOTICE pkg/licenses/minijail-NOTICE; cp libcap-2.75/License pkg/licenses/libcap-License; echo 'Minijail linux-v2026.05.18 BSD-3-Clause; libcap 2.75 BSD-3-Clause selected' >pkg/licenses/credits; grep -hi 'copyright' libcap-2.75/libcap/{cap_alloc.c,cap_flag.c,cap_proc.c,cap_syscalls.c,libcap.h,include/sys/capability.h} mj/{libminijail.c,syscall_filter.c,signal_handler.c,bpf.c,landlock_util.c,util.c,system.c,syscall_wrapper.c,config_parser.c,bpf.h,config_parser.h,gen_constants-inl.h,gen_syscalls-inl.h,landlock_util.h,libconstants.h,libminijail-private.h,libminijail.h,libsyscalls.h,signal_handler.h,syscall_filter.h,syscall_wrapper.h,system.h,util.h,arch.h,landlock.h} |sort -u >>pkg/licenses/credits; chmod 755 pkg pkg/licenses; chmod 644 pkg/licenses/*; tar --sort=name --format=gnu --owner=0 --group=0 --numeric-owner --mtime="@$epoch" -cf package.tar -C pkg .; sha256sum package.tar); done; cmp alpha/package.tar beta/package.tar; cd alpha; sha256sum pkg/licenses/*; stat -c %s package.tar; grep -nEi 'GPL|license' libcap-2.75/License|head -6
+          cd "$d"
+          cd alpha; for f in *.so;do echo $f;stat -c %s $f;readelf -d $f|grep -E 'NEEDED|RPATH|RUNPATH|SONAME';readelf -V $f|grep 'Name: GLIBC'|awk '{print $3}'|sort -Vu|tail -1;grep -oE '[a-zA-Z0-9_-]+\.a\([^)]+\)' $f.map|sort -u|xargs;grep '^LOAD ' $f.map|sed 's@.*/@@'|grep -E 'crt|\.o$' |xargs;done; grep -Ei 'GPL|license|copyright|include "|adapted|copied' mj/libminijailpreload.c|head -18
+          cd "$d"
+          mkdir unpack work empty
+          tar -xf alpha/package.tar -C unpack
+          cmp unpack/libminijail.so alpha/libminijail.so
+          lib=unpack/libminijail.so
+          readelf -h "$lib" | grep -F 'Advanced Micro Devices X86-64'
+          readelf -h "$lib" | grep -F ELF64
+          readelf -d "$lib" > dynamic.txt
+          ! grep -E 'NEEDED.*libcap|RPATH|RUNPATH' dynamic.txt || exit 81
+          for obj in cap_alloc cap_flag cap_proc cap_syscalls; do
+            grep -F "$d/alpha/libcap.a($obj.o)" alpha/libminijail.so.map >/dev/null || exit 82
+          done
+          printf test >private
+          ln -s ../private work/alias
+          cat >policy <<'END_FIXTURE'
+          read: 1
+          write: 1
+          close: 1
+          openat: 1
+          newfstatat: 1
+          fstat: 1
+          brk: 1
+          mmap: 1
+          mprotect: 1
+          munmap: 1
+          set_tid_address: 1
+          set_robust_list: 1
+          rseq: 1
+          prlimit64: 1
+          getrandom: 1
+          getpid: 1
+          rt_sigaction: 1
+          rt_sigprocmask: 1
+          exit: 1
+          exit_group: 1
+          execve: 1
+          readlinkat: 1
+          getuid: 1
+          geteuid: 1
+          getgid: 1
+          getegid: 1
+          sigaltstack: 1
+          futex: 1
+          sched_getaffinity: 1
+          clock_gettime: 1
+          clone: return 1
+          socket: return 1
+          prctl: 1
+          arch_prctl: 1
+          readlink: 1
+          END_FIXTURE
+          cat >probe.c <<'END_FIXTURE'
+          #include <stdio.h>
+          #include <unistd.h>
+          #include <stdlib.h>
+          #include <fcntl.h>
+          #include <sys/socket.h>
+          #include <sys/wait.h>
+          #include <errno.h>
+          static int attempt(const char *path,int flags){int f=open(path,flags,0600);if(f<0)return errno;close(f);return 0;}
+          int main(void){
+           int started=attempt("work/started",O_CREAT|O_EXCL|O_WRONLY);if(started)return 50;
+           int own=attempt("work/ok",O_CREAT|O_WRONLY),readback=attempt("work/ok",O_RDONLY),outside=attempt("private",O_RDONLY),alias=attempt("work/alias",O_RDONLY),wr=attempt("private",O_WRONLY);
+           int sock=socket(AF_INET,SOCK_STREAM,0);int net=sock<0?errno:0;if(sock>=0)close(sock);
+           pid_t p=fork();if(!p)_exit(0);int child=p<0?errno:0;if(p>0)waitpid(p,0,0);
+           int env=getenv("VIS_TEST_MARK")!=NULL;
+           printf("own=%d readback=%d outside=%d alias=%d write=%d socket=%d fork=%d env=%d pid=%d\n",own,readback,outside,alias,wr,net,child,env,getpid());
+           return own||readback||outside!=EACCES||alias!=EACCES||wr!=EACCES||net!=EPERM||child!=EPERM||env;
+          }
+          END_FIXTURE
+          cat >gate.c <<'END_FIXTURE'
+          #include <sys/prctl.h>
+          #include <sys/socket.h>
+          #include <sys/wait.h>
+          #include <fcntl.h>
+          #include <errno.h>
+          #include <unistd.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <stdio.h>
+          static int deny(const char *p,int flags){int f=open(p,flags); if(f<0)return errno==EACCES;close(f);return 0;}
+          int main(int argc,char **argv){
+           if(argc!=2||getenv("VIS_TEST_MARK"))return 31;
+           if(prctl(PR_GET_NO_NEW_PRIVS,0,0,0,0)!=1||prctl(PR_GET_SECCOMP,0,0,0,0)!=2)return 32;
+           if(!deny("private",O_RDONLY)||!deny("private",O_WRONLY)||!deny("work/alias",O_RDONLY))return 33;
+           int f=open("work/check",O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW,0600);if(f<0)return 34;
+           if(write(f,"1",1)!=1||close(f))return 35;
+           if(socket(AF_INET,SOCK_STREAM,0)!=-1||errno!=EPERM)return 36;
+           pid_t p=fork();if(!p)_exit(0);if(p>0||errno!=EPERM)return 37;
+           if((getpid()==1)!=(!strcmp(argv[1],"pid1")))return 38;
+           char *args[]={"probe",NULL};char *env[]={NULL};execve("./probe",args,env);return 39;
+          }
+          END_FIXTURE
+          cat >checked.c <<'END_FIXTURE'
+          #define _GNU_SOURCE
+          #include <dlfcn.h>
+          #include <sys/stat.h>
+          #include "libminijail.h"
+          #include <stdlib.h>
+          #include <string.h>
+          int main(int argc, char **argv){
+           Dl_info info; struct stat actual,expected;
+           if(!dladdr((void *)minijail_new,&info) || stat(info.dli_fname,&actual) || stat("unpack/libminijail.so",&expected) || actual.st_dev!=expected.st_dev || actual.st_ino!=expected.st_ino)return 83;
+           if(argc!=6 || clearenv() || !minijail_is_fs_restriction_available())return 71;
+           struct minijail *j=minijail_new(); if(!j)return 72;
+           minijail_close_open_fds(j);
+           for(int i=0;i<3;i++){if(minijail_preserve_fd(j,i,i))return 76;}
+           minijail_no_new_privs(j);
+           if(!minijail_add_fs_restriction_rx(j,argv[1]) || !minijail_add_fs_restriction_rx(j,argv[2]) || !minijail_add_fs_restriction_rw(j,argv[3]))return 73;
+           if(!minijail_is_fs_restriction_ruleset_initialized(j))return 75;
+           if(strcmp(argv[5],"no_seccomp")){minijail_use_seccomp_filter(j);minijail_parse_seccomp_filters(j,argv[4]);}
+           char *args[]={argv[1],"normal",NULL};
+           if(minijail_run_no_preload(j,argv[1],args))return 74;
+           int rc=minijail_wait(j); minijail_destroy(j); return rc;
+          }
+          END_FIXTURE
+          cat >checks.py <<'END_FIXTURE'
+          from pathlib import Path
+          import subprocess as sp
+          d=Path.cwd();w=d/'work'
+          for mode,rc in [('no_seccomp',32),('wrong_rw',34)]+[('ok',0)]*30:
+           for s in ['check','ok','started']:(w/s).unlink(missing_ok=True)
+           p=sp.run([d/'unpacked',d/'gate',d/'probe',w if mode!='wrong_rw' else d/'empty',d/'policy',mode],env={'VIS_TEST_MARK':'1'},input=b'',capture_output=True,timeout=5)
+           assert p.returncode==rc and (w/'started').exists()==(rc==0),(mode,p)
+           if not rc:assert p.stdout.startswith(b'own=0 readback=0 outside=13 alias=13 write=13 socket=1 fork=1 env=0 pid='),p
+           else:assert not p.stdout,p
+          print('30+2 PASS',p.stdout)
+          END_FIXTURE
+          cc -static -O2 -Wall -Werror -o gate gate.c
+          cc -static -O2 -Wall -Werror -o probe probe.c
+          cc -O2 -Wall -Werror -Ialpha/mj -fPIC checked.c -ldl -Lunpack -lminijail -Wl,-rpath,"$d/unpack" -o unpacked
+          sha256sum gate probe policy unpacked
+          python3 checks.py
