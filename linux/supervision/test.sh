@@ -28,5 +28,9 @@ for name in lifetime broker; do
         printf 'unix: ok\nprivate TCP: %s\ncross-net: %s\n' "$tcp" "$tcp" >expected
     fi
     diff -u expected actual
+    if [[ $name == broker ]]; then
+        env -i ./a exit </dev/null >actual
+        diff -u expected actual
+    fi
     echo "$name: passed"
 done

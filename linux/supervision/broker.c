@@ -438,6 +438,7 @@ struct entry {
 struct registry {
     uint64_t job, epoch, host_net, guest_net;
     struct entry slots[2];
+    int worker;
     bool retired;
 };
 static void invalidate(struct entry *e) {
@@ -453,6 +454,15 @@ static void retire(struct registry *r) {
     for (unsigned i = 0; i < 2; i++)
         invalidate(&r->slots[i]);
 }
+/* Exclusive pidfd, opened before any broker sockets. Never transferred or
+ * closed until after retirement. Fail closed even on interrupted polls. */
+static bool running(struct registry *r) {
+    struct pollfd p = {.fd = r->worker, .events = POLLIN};
+    if (!r->retired && p.fd >= 0 && poll(&p, 1, 0) == 0)
+        return true;
+    retire(r);
+    return false;
+}
 static bool conflict(struct link_pin a, struct link_pin b) {
     struct permit x = a.permit, y = b.permit;
     return x.port == y.port || x.listener == y.listener || x.client == y.client ||
@@ -462,7 +472,7 @@ static bool conflict(struct link_pin a, struct link_pin b) {
  * sockets until retirement; pin separate close-on-exec relay descriptors. */
 static bool enroll(struct registry *r, struct authorization grant, struct leg from, struct leg to) {
     struct binding b = grant.live;
-    if (r->retired || !grant.enabled || !r->job || !r->epoch || b.job != r->job ||
+    if (!running(r) || !grant.enabled || !r->job || !r->epoch || b.job != r->job ||
         b.epoch != r->epoch || !b.peer || (b.dir != PROXY && b.dir != INBOUND))
         return false;
     if (!r->host_net || !r->guest_net || r->host_net == r->guest_net ||
@@ -493,7 +503,7 @@ static bool enroll(struct registry *r, struct authorization grant, struct leg fr
     return true;
 }
 static struct entry *lookup(struct registry *r, struct handle h) {
-    if (r->retired || r->job != h.job || r->epoch != h.epoch ||
+    if (!running(r) || r->job != h.job || r->epoch != h.epoch ||
         (h.dir != PROXY && h.dir != INBOUND))
         return NULL;
     struct entry *e = &r->slots[h.dir - PROXY];
@@ -566,7 +576,32 @@ static void drop_leg(struct leg l) {
     close(l.client);
     close(l.server);
 }
-static void cross_networks(void) {
+struct child {
+    pid_t pid;
+    int watch, gate;
+};
+static struct child spawn(void) {
+    int gate[2];
+    assert(!pipe2(gate, O_CLOEXEC));
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        assert(gate[0] >= 3 && !dup2(gate[0], 0) && !syscall(SYS_close_range, 1U, ~0U, 0));
+        char c;
+        _exit(read(0, &c, 1) == 0 ? 0 : 1);
+    }
+    assert(!close(gate[0]));
+    int fd = syscall(SYS_pidfd_open, pid, 0);
+    assert(fd >= 0);
+    return (struct child){pid, fd, gate[1]};
+}
+static void finish(struct child child) {
+    int status;
+    assert(!close(child.gate));
+    assert(waitpid(child.pid, &status, 0) == child.pid && WIFEXITED(status) &&
+           !WEXITSTATUS(status));
+}
+static void cross_networks(struct child child, bool exit_first) {
     /* Host-side stand-in: already in a private loopback-only namespace. */
     struct leg service = connect_local(0), caller = connect_local(0);
     struct binding px = {11, 12, 13, PROXY}, in = {11, 12, 13, INBOUND};
@@ -583,7 +618,8 @@ static void cross_networks(void) {
                guest_listener = connect_local(p.inbound.port);
     assert(pinned(service, host_service, px) && pinned(caller, host_caller, in));
     assert(!pinned(guest_proxy, host_service, px) && !pinned(guest_listener, host_caller, in));
-    struct registry registry = {.job = px.job,
+    struct registry registry = {.worker = child.watch,
+                                .job = px.job,
                                 .epoch = px.epoch,
                                 .host_net = host_service.net,
                                 .guest_net = net_id(guest_proxy.listener)};
@@ -613,11 +649,20 @@ static void cross_networks(void) {
     assert(!enroll(&registry, bad, service, guest_proxy));
     assert(enroll(&registry, inbound, caller, guest_listener));
     roundtrip(&registry, outgoing, guest_proxy.client, service.server);
-    assert(revoke_route(&registry, outgoing) && !revoke_route(&registry, outgoing));
-    assert(!enroll(&registry, proxy, guest_proxy, service));
-    discarded(&registry, outgoing, guest_proxy.client, service.server);
-    roundtrip(&registry, incoming, caller.client, guest_listener.server);
-    retire(&registry);
+    if (exit_first) {
+        roundtrip(&registry, incoming, caller.client, guest_listener.server);
+        finish(child);
+        assert(!step(&registry, outgoing, false, true));
+        assert(registry.retired && registry.slots[0].bridge.dead && registry.slots[1].bridge.dead);
+        discarded(&registry, outgoing, guest_proxy.client, service.server);
+    } else {
+        assert(revoke_route(&registry, outgoing) && !revoke_route(&registry, outgoing));
+        assert(!enroll(&registry, proxy, guest_proxy, service));
+        discarded(&registry, outgoing, guest_proxy.client, service.server);
+        roundtrip(&registry, incoming, caller.client, guest_listener.server);
+        retire(&registry);
+        finish(child);
+    }
     discarded(&registry, incoming, caller.client, guest_listener.server);
     assert(!enroll(&registry, inbound, caller, guest_listener));
     drop_leg(guest_proxy);
@@ -626,13 +671,15 @@ static void cross_networks(void) {
     drop_leg(caller);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    assert(argc == 1 || (argc == 2 && !strcmp(argv[1], "exit")));
     matrix();
     assert(getuid() && getgid());
     alarm(8);
     umask(077);
     struct stat cwd;
     assert(!stat(".", &cwd) && cwd.st_uid == getuid() && !(cwd.st_mode & 077));
+    struct child child = spawn();
     rights();
     int local[2], other[2];
     assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, local));
@@ -640,6 +687,8 @@ int main(void) {
     exercise(IPC, -1, local[0], local[1], other[0], 0);
     puts("unix: ok");
     if (enter()) {
+        finish(child);
+        assert(!close(child.watch));
         puts("private TCP: refused");
         puts("cross-net: refused");
         return 0;
@@ -667,7 +716,8 @@ int main(void) {
     }
     close(l2);
     close(l);
-    cross_networks();
+    cross_networks(child, argc == 2);
+    assert(!close(child.watch));
     puts("private TCP: ok");
     puts("cross-net: ok");
 }
