@@ -29,8 +29,10 @@ for name in lifetime broker; do
     fi
     diff -u expected actual
     if [[ $name == broker ]]; then
-        env -i ./a exit </dev/null >actual
-        diff -u expected actual
+        for mode in exit idle deadline; do
+            env -i ./a "$mode" </dev/null >actual
+            diff -u expected actual
+        done
     fi
     echo "$name: passed"
 done

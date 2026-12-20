@@ -21,12 +21,16 @@ The single owner keeps one in-memory registry per job, with a single-use
 slot per direction. A handle selects a live entry, never a cached grant.
 The host owns the original sockets exclusively until teardown. Do not copy
 registries or reuse job IDs, epochs or connections. Revocation of one slot
-leaves the other usable. Retiring the job burns both slots. A second run drains neither lane before the controlled child exits.
+leaves the other usable. Retiring the job burns both slots.
+The exit cases leave both directions buffered.
 The child starts before socket setup and only waits for pipe EOF. The
 trusted broker exclusively owns its pidfd and polls before enrollment
 and each lookup. Observed exit or poll error retires both slots. This
 is not atomic with worker exit: an operation already past the check can
-complete. Idle cleanup still needs an event loop. Only fixed test
+complete. A terminal idle wait polls the pidfd alone. Exit, timeout or
+error retires both slots before reaping, without another network step.
+One test keeps the child alive through timeout. The supervisor still
+owns child cleanup. This is not a general event loop. Only fixed test
 endpoints participate. No gateway identity, durable grant store or real
 service is connected.
 

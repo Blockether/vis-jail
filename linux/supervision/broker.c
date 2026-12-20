@@ -463,6 +463,15 @@ static bool running(struct registry *r) {
     retire(r);
     return false;
 }
+/* Terminal idle wait. A timeout or poll error also ends the job's routes.
+ * The supervisor remains responsible for stopping and reaping the child. */
+static bool idle_until_exit(struct registry *r, int timeout_ms) {
+    struct pollfd p = {.fd = r->worker, .events = POLLIN};
+    bool exited = !r->retired && p.fd >= 0 && timeout_ms >= 0 && poll(&p, 1, timeout_ms) == 1 &&
+                  (p.revents & POLLIN);
+    retire(r);
+    return exited;
+}
 static bool conflict(struct link_pin a, struct link_pin b) {
     struct permit x = a.permit, y = b.permit;
     return x.port == y.port || x.listener == y.listener || x.client == y.client ||
@@ -595,13 +604,17 @@ static struct child spawn(void) {
     assert(fd >= 0);
     return (struct child){pid, fd, gate[1]};
 }
-static void finish(struct child child) {
+static void reap(struct child child) {
     int status;
-    assert(!close(child.gate));
     assert(waitpid(child.pid, &status, 0) == child.pid && WIFEXITED(status) &&
            !WEXITSTATUS(status));
 }
-static void cross_networks(struct child child, bool exit_first) {
+static void finish(struct child child) {
+    assert(!close(child.gate));
+    reap(child);
+}
+enum scenario { EXPLICIT, ON_STEP, IDLE, DEADLINE };
+static void cross_networks(struct child child, enum scenario mode) {
     /* Host-side stand-in: already in a private loopback-only namespace. */
     struct leg service = connect_local(0), caller = connect_local(0);
     struct binding px = {11, 12, 13, PROXY}, in = {11, 12, 13, INBOUND};
@@ -649,10 +662,28 @@ static void cross_networks(struct child child, bool exit_first) {
     assert(!enroll(&registry, bad, service, guest_proxy));
     assert(enroll(&registry, inbound, caller, guest_listener));
     roundtrip(&registry, outgoing, guest_proxy.client, service.server);
-    if (exit_first) {
+    if (mode != EXPLICIT) {
         roundtrip(&registry, incoming, caller.client, guest_listener.server);
-        finish(child);
-        assert(!step(&registry, outgoing, false, true));
+        if (mode == ON_STEP) {
+            finish(child);
+            assert(!step(&registry, outgoing, false, true));
+        } else {
+            assert(running(&registry));
+            if (mode == IDLE)
+                assert(!close(child.gate));
+            assert(idle_until_exit(&registry, mode == IDLE ? 2000 : 1) == (mode == IDLE));
+            for (unsigned i = 0; i < 2; i++) {
+                struct bridge *b = &registry.slots[i].bridge;
+                assert(registry.retired && b->dead && b->forward.dead && b->reply.dead &&
+                       !b->forward.count && !b->reply.count);
+            }
+            if (mode == IDLE)
+                reap(child);
+            else {
+                assert(!waitpid(child.pid, NULL, WNOHANG));
+                finish(child);
+            }
+        }
         assert(registry.retired && registry.slots[0].bridge.dead && registry.slots[1].bridge.dead);
         discarded(&registry, outgoing, guest_proxy.client, service.server);
     } else {
@@ -672,7 +703,18 @@ static void cross_networks(struct child child, bool exit_first) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 1 || (argc == 2 && !strcmp(argv[1], "exit")));
+    enum scenario mode = EXPLICIT;
+    if (argc != 1) {
+        assert(argc == 2);
+        if (!strcmp(argv[1], "idle"))
+            mode = IDLE;
+        else if (!strcmp(argv[1], "deadline"))
+            mode = DEADLINE;
+        else {
+            assert(!strcmp(argv[1], "exit"));
+            mode = ON_STEP;
+        }
+    }
     matrix();
     assert(getuid() && getgid());
     alarm(8);
@@ -716,7 +758,7 @@ int main(int argc, char **argv) {
     }
     close(l2);
     close(l);
-    cross_networks(child, argc == 2);
+    cross_networks(child, mode);
     assert(!close(child.watch));
     puts("private TCP: ok");
     puts("cross-net: ok");
