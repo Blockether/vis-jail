@@ -20,7 +20,7 @@ The [Linux build][unix-build] uses the kernel mount API directly.
 Use Linux UAPI and libc headers that define the mount API, `mount_setattr`,
 `io_uring`, `clone3`, `pidfd_getfd` and `pidfd_send_signal` system calls.
 The [Linux tests][unix-tests] require Landlock ABI 3 or later and user, PID,
-mount and network namespaces.
+mount, IPC and network namespaces.
 
 Keep [`visjail-ui.exe` beside `visjail.dll`][windows-source] on a fixed local
 drive. Use a fixed local drive for workspaces. The [Windows build][windows-build]
@@ -85,7 +85,7 @@ meets every requirement of the host policy.
 | Platform | Profile | Policy fields |
 | --- | --- | --- |
 | `darwin` | `live-path` | `seatbelt_profile`, `owner_mark`, `unconfined` |
-| `linux` | `live-path` | `namespace_argv`, `exec_setup`, `managed_wait`, `background_status`, `proxy_port`, `inbound_port`, `unconfined`. Also `landlock_profile` with Landlock ABI 3 or later, and `signal_scope` and `abstract_unix_scope` with ABI 6 or later. |
+| `linux` | `live-path` | `namespace_argv`, `namespace_leaf_no_tasks`, `namespace_private_ipc`, `exec_setup`, `managed_wait`, `background_status`, `proxy_port`, `inbound_port`, `unconfined`. Also `landlock_profile` with Landlock ABI 3 or later, and `signal_scope` and `abstract_unix_scope` with ABI 6 or later. |
 | `windows` | `copy-in` | `staged_app`, `private_work`, `private_tmp`, `host_grant`, `network_off`, `proxy_port` |
 
 Every platform also reports `launch_ops` and `pass_fds`. `visjail_spawn_v2` takes two
@@ -183,7 +183,7 @@ Linux requires glibc 2.35 or later on supported builds, trusted procfs and
 executable sealed memfds for setup. The launcher must already have dumpability
 1. Serialize dump policy changes with spawn. Other caller policies are refused before setup; never change a host's
 security policy to enable a launch. Namespace setup also requires user, PID,
-mount and network namespaces and the kernel mount API.
+mount, IPC and network namespaces and the kernel mount API.
 
 For a namespace launch, pass `visjail --die-with-parent --unshare-pid --proc /proc --dev /dev`,
 optional `--new-session`, then the ordered live mounts and masks. Follow them with
@@ -192,6 +192,13 @@ and `--remount-ro / --chdir DIR -- COMMAND ARGS...`. Pass an empty profile.
 The absolute `--chdir` path resolves in the final guest view. Both spawn calls
 ignore `cwd` in namespace mode. Landlock and unconfined Linux launches use `cwd` instead.
 Unknown options or missing isolation controls stop the launch.
+
+`namespace_private_ipc` means each namespace launch gets its own IPC
+namespace. System V queues, semaphore sets and shared memory are private
+to that launch, including leaf and bridged jobs. Setup fails if the kernel
+refuses the IPC namespace. All Landlock profiles instead block System V
+IPC calls with `EPERM`. Unconfined launches keep the caller's IPC namespace.
+This guarantee does not cover files or descriptors shared by the caller.
 
 `namespace_leaf_no_tasks` means `visjail_spawn_v2` accepts
 `VISJAIL_CONFINED | VISJAIL_LEAF_NO_TASKS`. Put `--leaf-no-tasks` just

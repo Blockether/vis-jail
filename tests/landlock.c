@@ -27,9 +27,23 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s (%s)\n", \
   __LINE__, #x, strerror(errno)); exit(1); } } while (0)
 
+/* Use invalid IDs so a missing filter cannot change host objects. */
+static void
+deny_sysv_ipc(void)
+{
+  const long calls[] = {
+    SYS_msgget, SYS_msgctl, SYS_msgsnd, SYS_msgrcv,
+    SYS_semget, SYS_semctl, SYS_semop, SYS_semtimedop,
+    SYS_shmget, SYS_shmctl, SYS_shmat, SYS_shmdt
+  };
+  for (size_t i = 0; i < sizeof calls / sizeof *calls; ++i)
+    CHECK(syscall(calls[i], -1L, 0L, 0L, 0L, 0L, 0L) == -1 && errno == EPERM);
+}
+
 static void
 child(int orphan, int online, int shell)
 {
+  deny_sysv_ipc();
   int fd = open("allowed", O_WRONLY | O_CREAT | O_EXCL, 0600);
   CHECK(fd >= 0);
   CHECK(ioctl(fd, FIOCLEX) == 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
@@ -114,6 +128,7 @@ child(int orphan, int online, int shell)
 static void
 program_child(int online)
 {
+  deny_sysv_ipc();
   int fd = open("allowed", O_WRONLY | O_CREAT | O_EXCL, 0600);
   CHECK(fd >= 0);
   CHECK(fchmod(fd, 0700) == 0 && utimensat(AT_FDCWD, "allowed", NULL, 0) == 0);

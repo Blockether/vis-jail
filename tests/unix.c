@@ -13,6 +13,9 @@
 #include <arpa/inet.h>
 #include <poll.h>
 #include <sys/prctl.h>
+#include <sys/msg.h>
+#include <sys/sem.h>
+#include <sys/shm.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/statvfs.h>
@@ -896,7 +899,7 @@ bridge_drain(int pressure)
 }
 
 static void
-leaf_start(void)
+leaf_start(int r[VISJAIL_RESULT_COUNT])
 {
   char blob[PATH_MAX * 10], library[PATH_MAX], why[512] = {0};
   size_t used = 0;
@@ -912,15 +915,62 @@ leaf_start(void)
     "--chdir", "/", "--", self};
   for (size_t i = 0; i < sizeof args / sizeof *args; ++i)
     add(blob, sizeof blob, &used, args[i]);
-  int r[VISJAIL_RESULT_COUNT];
   int rc = visjail_spawn_v2(blob, (int)used, "", 1, "/", NULL,
                             VISJAIL_CONFINED | VISJAIL_LEAF_NO_TASKS, 0, 0, 0, 0,
                             NULL, 0, NULL, 0, r, why, sizeof why);
   if (rc) fprintf(stderr, "leaf: %s\n", why);
   CHECK(rc == 0);
-  CHECK(visjail_close(r[1]) == 0);
-  finish(r, 0);
-  puts("PASS namespace leaf via public ABI");
+}
+
+/* Both guests must be able to own the same keys while the host holds them. */
+static void
+ipc_guest(void)
+{
+  key_t key;
+  CHECK(read(STDIN_FILENO, &key, sizeof key) == sizeof key && key != IPC_PRIVATE);
+  CHECK(msgget(key, 0) == -1 && errno == ENOENT);
+  CHECK(semget(key, 0, 0) == -1 && errno == ENOENT);
+  CHECK(shmget(key, 0, 0) == -1 && errno == ENOENT);
+  int flags = IPC_CREAT | IPC_EXCL | 0600;
+  CHECK(msgget(key, flags) >= 0);
+  CHECK(semget(key, 1, flags) >= 0);
+  CHECK(shmget(key, 1, flags) >= 0);
+  CHECK(write(STDOUT_FILENO, "R", 1) == 1);
+  char byte;
+  CHECK(read(STDIN_FILENO, &byte, 1) == 0);
+}
+
+static void
+private_ipc(void)
+{
+  int leaf[VISJAIL_RESULT_COUNT], session[VISJAIL_RESULT_COUNT];
+  leaf_start(leaf);
+  CHECK(!spawn_fds(session, VISJAIL_CONFINED, "ipc", NULL, NULL, 0));
+  key_t key = ftok(root, 'V');
+  CHECK(key != (key_t)-1 && key != IPC_PRIVATE);
+  int flags = IPC_CREAT | IPC_EXCL | 0600;
+  int queue = msgget(key, flags);
+  int sem = semget(key, 1, flags);
+  int shm = shmget(key, 1, flags);
+  int ready = 0;
+  if (queue >= 0 && sem >= 0 && shm >= 0) {
+    int *jobs[] = {leaf, session};
+    for (int i = 0; i < 2; ++i) {
+      char byte;
+      if (visjail_write(jobs[i][1], &key, sizeof key) == sizeof key &&
+          visjail_poll(jobs[i][2], 5000) == 1 &&
+          visjail_read(jobs[i][2], &byte, 1) == 1 && byte == 'R')
+        ++ready;
+    }
+  }
+  if (queue >= 0) CHECK(!msgctl(queue, IPC_RMID, NULL));
+  if (sem >= 0) CHECK(!semctl(sem, 0, IPC_RMID));
+  if (shm >= 0) CHECK(!shmctl(shm, IPC_RMID, NULL));
+  CHECK(!visjail_close(leaf[1]) && !visjail_close(session[1]));
+  finish(leaf, 0);
+  finish(session, 0);
+  CHECK(ready == 2);
+  puts("PASS private System V IPC across host, namespace leaf and session");
 }
 
 static void
@@ -1521,7 +1571,12 @@ main(int argc, char **argv)
   char fixture[PATH_MAX];
   const char *caps;
 #if defined(__linux__)
+  if (argc == 2 && !strcmp(argv[1], "ipc")) {
+    ipc_guest();
+    return 0;
+  }
   if (argc == 1) {
+    ipc_guest();
     extern char **environ;
     if (*environ) return 2;
     pid_t pid = fork();
@@ -1787,8 +1842,9 @@ main(int argc, char **argv)
 #elif defined(__linux__)
   mount_test_regressions();
   owner_test();
+  CHECK(strstr(caps, "\"namespace_private_ipc\"") != NULL);
   leaf_refusals();
-  leaf_start();
+  private_ipc();
   mapping_policy();
   {
     char message[256] = {0};

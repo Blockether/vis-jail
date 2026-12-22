@@ -1017,7 +1017,7 @@ int vis_namespace_run(int n, char **v, int bridge, int pty, struct vis_proof *pi
         refused(10003, (unsigned)errno);
     map_one("/proc/self/uid_map", uid);
     map_one("/proc/self/gid_map", gid);
-    CHECK(!unshare(CLONE_NEWNS | CLONE_NEWPID | (p.offline ? CLONE_NEWNET : 0)));
+    CHECK(!unshare(CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWIPC | (p.offline ? CLONE_NEWNET : 0)));
     CHECK(!prctl(PR_SET_DUMPABLE, 0, 0, 0, 0));
     int parent = syscall(SYS_pidfd_open, getpid(), 0);
     CHECK(parent >= 0);

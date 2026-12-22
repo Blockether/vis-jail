@@ -172,6 +172,10 @@ restrict_syscalls(int network, int scope_signals, int shell, int program)
     DENY(SYS_ptrace), DENY(SYS_process_vm_readv), DENY(SYS_process_vm_writev),
     DENY(SYS_mount), DENY(SYS_umount2), DENY(SYS_pivot_root), DENY(SYS_chroot),
     DENY(SYS_unshare), DENY(SYS_setns), DENY(SYS_bpf), DENY(SYS_userfaultfd),
+    /* Without a private IPC namespace all System V IDs belong to the host. */
+    DENY(SYS_msgget), DENY(SYS_msgctl), DENY(SYS_msgsnd), DENY(SYS_msgrcv),
+    DENY(SYS_semget), DENY(SYS_semctl), DENY(SYS_semop), DENY(SYS_semtimedop),
+    DENY(SYS_shmget), DENY(SYS_shmctl), DENY(SYS_shmat), DENY(SYS_shmdt),
     DENY(SYS_keyctl), DENY(SYS_add_key), DENY(SYS_request_key),
     DENY(SYS_perf_event_open), DENY(SYS_open_by_handle_at),
     /* Program daemons start their own sessions. Their descendants then leave
