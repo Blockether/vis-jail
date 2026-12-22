@@ -896,6 +896,56 @@ bridge_drain(int pressure)
 }
 
 static void
+leaf_start(void)
+{
+  char blob[PATH_MAX * 10], library[PATH_MAX], why[512] = {0};
+  size_t used = 0;
+  const char *slash = strrchr(self, '/');
+  CHECK(slash != NULL);
+  int n = snprintf(library, sizeof library, "%.*s/libvisjail.so", (int)(slash - self), self);
+  CHECK(n > 0 && (size_t)n < sizeof library);
+  const char *args[] = {"visjail", "--die-with-parent", "--unshare-pid",
+    "--proc", "/proc", "--dev", "/dev", "--leaf-no-tasks",
+    "--ro-bind", "/usr", "/usr", "--ro-bind-try", "/lib", "/lib",
+    "--ro-bind-try", "/lib64", "/lib64", "--ro-bind", self, self,
+    "--ro-bind", library, library, "--unshare-net", "--remount-ro", "/",
+    "--chdir", "/", "--", self};
+  for (size_t i = 0; i < sizeof args / sizeof *args; ++i)
+    add(blob, sizeof blob, &used, args[i]);
+  int r[VISJAIL_RESULT_COUNT];
+  int rc = visjail_spawn_v2(blob, (int)used, "", 1, "/", NULL,
+                            VISJAIL_CONFINED | VISJAIL_LEAF_NO_TASKS, 0, 0, 0, 0,
+                            NULL, 0, NULL, 0, r, why, sizeof why);
+  if (rc) fprintf(stderr, "leaf: %s\n", why);
+  CHECK(rc == 0);
+  CHECK(visjail_close(r[1]) == 0);
+  finish(r, 0);
+  puts("PASS namespace leaf via public ABI");
+}
+
+static void
+leaf_refusals(void)
+{
+  const char argv[] = "visjail\0--die-with-parent\0--unshare-pid\0--proc\0/proc\0--dev\0/dev\0"
+                      "--leaf-no-tasks\0--unshare-net\0--remount-ro\0/\0--chdir\0/\0--\0/bin/true";
+  CHECK(strstr(visjail_capabilities(), "\"namespace_leaf_no_tasks\"") != NULL);
+  for (int mode = 0; mode < 4; ++mode) {
+    int r[VISJAIL_RESULT_COUNT];
+    char why[256] = {0};
+    int flags = VISJAIL_CONFINED | VISJAIL_LEAF_NO_TASKS;
+    int rc = mode == 0
+      ? visjail_spawn(argv, sizeof argv, "", 1, "/", NULL, flags, 0, 0, 0, 0,
+                      r, why, sizeof why)
+      : visjail_spawn_v2(argv, sizeof argv, mode == 3 ? "X=Y" : "", mode == 3 ? 4 : 1,
+                         "/", mode == 1 ? "landlock:off\n" : NULL,
+                         mode == 2 ? VISJAIL_CONFINED : flags, 0, 0, 0, 0,
+                         NULL, 0, NULL, 0, r, why, sizeof why);
+    CHECK(rc != 0 && why[0]);
+    for (int i = 0; i < VISJAIL_RESULT_COUNT; ++i) CHECK(r[i] == -1);
+  }
+}
+
+static void
 mapping_policy(void)
 {
   pid_t child = fork();
@@ -1457,12 +1507,39 @@ descriptors(int flags)
 #endif
 }
 
+#if defined(__linux__)
+static void *leaf_thread(void *arg)
+{
+  return arg;
+}
+#endif
+
 int
 main(int argc, char **argv)
 {
   int r[4], fd;
   char fixture[PATH_MAX];
   const char *caps;
+#if defined(__linux__)
+  if (argc == 1) {
+    extern char **environ;
+    if (*environ) return 2;
+    pid_t pid = fork();
+    if (pid == 0) _exit(3);
+    if (pid > 0) {
+      (void)waitpid(pid, NULL, 0);
+      return 4;
+    }
+    if (errno != EPERM) return 5;
+    pthread_t thread;
+    int result = pthread_create(&thread, NULL, leaf_thread, NULL);
+    if (!result) {
+      (void)pthread_join(thread, NULL);
+      return 6;
+    }
+    return result == EPERM ? 0 : 7;
+  }
+#endif
   if (argc > 1 && !strcmp(argv[1], "tree"))
     {
       alarm(15);
@@ -1710,6 +1787,8 @@ main(int argc, char **argv)
 #elif defined(__linux__)
   mount_test_regressions();
   owner_test();
+  leaf_refusals();
+  leaf_start();
   mapping_policy();
   {
     char message[256] = {0};

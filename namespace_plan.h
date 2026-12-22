@@ -10,7 +10,7 @@ struct mount_step {
     const char *source, *target;
 };
 struct ns_plan {
-    int session, offline, start, end;
+    int session, offline, no_tasks, start, end;
     const char *cwd;
     char **command;
 };
@@ -95,6 +95,7 @@ static int parse_plan(char **v, int n, int bridge, struct ns_plan *out) {
         if (!take(v, n, &i, head[k]))
             return 0;
     p.session = take(v, n, &i, "--new-session");
+    p.no_tasks = take(v, n, &i, "--leaf-no-tasks");
     int cursor = p.start = i;
     for (;;) {
         struct mount_step m;
@@ -141,6 +142,9 @@ static int parse_plan(char **v, int n, int bridge, struct ns_plan *out) {
         return 0;
     p.cwd = v[i++];
     if (!take(v, n, &i, "--") || i >= n || !v[i][0])
+        return 0;
+    if (p.no_tasks && (bridge || !p.offline || p.session || i != n - 1 ||
+                       !clean_path(p.cwd) || !clean_path(v[i]) || !strcmp(v[i], "/")))
         return 0;
     p.command = v + i;
     *out = p;

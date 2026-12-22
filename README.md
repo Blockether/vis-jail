@@ -193,6 +193,16 @@ The absolute `--chdir` path resolves in the final guest view. Both spawn calls
 ignore `cwd` in namespace mode. Landlock and unconfined Linux launches use `cwd` instead.
 Unknown options or missing isolation controls stop the launch.
 
+`namespace_leaf_no_tasks` means `visjail_spawn_v2` accepts
+`VISJAIL_CONFINED | VISJAIL_LEAF_NO_TASKS`. Put `--leaf-no-tasks` just
+before the mounts. Require `--unshare-net`, an absolute executable and
+cwd, and no arguments, environment, PTY, ports, launch ops or extra file
+descriptors. The principal cannot create processes or threads. The caller
+still supplies the mount policy. This is not a general sandbox parity claim.
+The capability describes the library, not kernel availability. If setup
+fails, the executable does not run. Landlock and the legacy spawn entry
+refuse this mode; do not retry without it.
+
 Use `--deny-write PATH` after grants and before masks. This clones only
 what the guest can see, recursively read-only. It never imports host files.
 A missing target must remain absent under a read-only parent. A later

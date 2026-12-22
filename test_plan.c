@@ -58,7 +58,22 @@ static void generated(void) {
     v[FILE_MASK] = saved;
     REQUIRE(parse_plan(v, n, 0, &p));
 }
+static void leaf(void) {
+    char *v[] = {"visjail", "--die-with-parent", "--unshare-pid", "--proc", "/proc",
+                 "--dev", "/dev", "--leaf-no-tasks", "--unshare-net", "--remount-ro", "/",
+                 "--chdir", "/work", "--", "/entry"};
+    int n = sizeof v / sizeof *v;
+    struct ns_plan p;
+    REQUIRE(parse_plan(v, n, 0, &p));
+    REQUIRE(!parse_plan(v, n, 1, &p));
+    v[8] = "--new-session";
+    REQUIRE(!parse_plan(v, n, 0, &p));
+    v[8] = "--unshare-net";
+    v[n - 1] = "entry";
+    REQUIRE(!parse_plan(v, n, 0, &p));
+}
 int main(void) {
+    leaf();
     char *late[] = {"visjail", "--die-with-parent", "--unshare-pid", "--proc", "/proc",
                     "--dev", "/dev", "--ro-bind", "/etc", "/etc", "--bind-try", "/usr", "/usr",
                     "--remount-ro", "/", "--chdir", "/", "--", "/bin/true", NULL};

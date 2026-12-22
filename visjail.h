@@ -21,6 +21,8 @@
  * PID 1 stops forwarding after principal exit. Soft group signals may
  * still reach shared-group survivors. Hard cancel, then reap the guardian. */
 #define VISJAIL_BACKGROUND 8
+/* Linux namespace only, spawn_v2 only. Requires --leaf-no-tasks. */
+#define VISJAIL_LEAF_NO_TASKS 16
 #define VISJAIL_RESULT_COUNT 4
 #ifdef __linux__
 #define VISJAIL_ABI_VERSION 3

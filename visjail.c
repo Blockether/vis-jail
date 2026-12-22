@@ -769,8 +769,10 @@ visjail_spawn(const char *argv_blob, int argv_len,
               int result[VISJAIL_RESULT_COUNT],
               char *error, int error_cap)
 {
+  /* The legacy entry never accepts a leaf request. */
+  int legacy_leaf = flags & VISJAIL_LEAF_NO_TASKS;
   return visjail_spawn_v2(argv_blob, argv_len, env_blob, env_len, cwd, profile,
-                          flags, rows, cols, proxy_port, inbound_port,
+                          legacy_leaf ? -1 : flags, rows, cols, proxy_port, inbound_port,
                           NULL, 0, NULL, 0, result, error, error_cap);
 }
 
@@ -835,7 +837,15 @@ int visjail_spawn_v2(const char *argv_blob, int argv_len, const char *env_blob, 
     return answer_error(error, error_cap, "background status requires Linux namespaces");
 #endif
   }
-  if (flags & ~(VISJAIL_PTY | VISJAIL_MERGE_STDERR | VISJAIL_CONFINED | VISJAIL_BACKGROUND))
+  if (flags & VISJAIL_LEAF_NO_TASKS) {
+#if defined(__linux__)
+    if (flags != (VISJAIL_CONFINED | VISJAIL_LEAF_NO_TASKS) || landlock || proxy_port || inbound_port || op_count || fd_count)
+      return answer_error(error, error_cap, "invalid namespace leaf request");
+#else
+    return answer_error(error, error_cap, "leaf requires Linux namespaces");
+#endif
+  }
+  if (flags & ~(VISJAIL_PTY | VISJAIL_MERGE_STDERR | VISJAIL_CONFINED | VISJAIL_BACKGROUND | VISJAIL_LEAF_NO_TASKS))
     return answer_error(error, error_cap, "unsupported spawn flags");
   if (proxy_port < 0 || proxy_port > 65535 || inbound_port < 0 || inbound_port > 65535)
     return answer_error(error, error_cap, "network bridge ports must be between 0 and 65535");
@@ -877,7 +887,8 @@ int visjail_spawn_v2(const char *argv_blob, int argv_len, const char *env_blob, 
   if (confined && !landlock)
     {
       struct ns_plan plan;
-      if (!parse_plan(argv, argc, proxy_port || inbound_port, &plan))
+      if (!parse_plan(argv, argc, proxy_port || inbound_port, &plan) ||
+          plan.no_tasks != !!(flags & VISJAIL_LEAF_NO_TASKS) || (plan.no_tasks && envc))
         {
           free_items(argv);
           free_items(env);

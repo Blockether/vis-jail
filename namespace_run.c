@@ -11,7 +11,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/audit.h>
 #include <linux/capability.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
 #include <linux/openat2.h>
 #include <linux/securebits.h>
 #include <sched.h>
@@ -967,6 +971,40 @@ static void arm_parent(int pidfd) {
     CHECK(!prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) && !poll(&parent, 1, 0));
     close(pidfd);
 }
+/* Install only in the principal, never in the namespace supervisors. */
+static int deny_new_tasks(void) {
+#if defined(__x86_64__)
+    const unsigned arch = AUDIT_ARCH_X86_64;
+#elif defined(__aarch64__)
+    const unsigned arch = AUDIT_ARCH_AARCH64;
+#else
+#error Unsupported Linux seccomp architecture
+#endif
+#define LOAD(field) BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, field))
+#define DENY(nr) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (nr), 0, 1), \
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
+    struct sock_filter code[] = {
+        LOAD(arch), BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, arch, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS), LOAD(nr),
+#if defined(__x86_64__)
+        /* x32 shares the x86-64 audit architecture. Do not admit its syscall table. */
+        BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000U, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+#endif
+        DENY(SYS_clone), DENY(SYS_clone3),
+#ifdef SYS_fork
+        DENY(SYS_fork),
+#endif
+#ifdef SYS_vfork
+        DENY(SYS_vfork),
+#endif
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+#undef DENY
+#undef LOAD
+    struct sock_fprog filter = {.len = sizeof code / sizeof code[0], .filter = code};
+    return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &filter);
+}
 int vis_namespace_run(int n, char **v, int bridge, int pty, struct vis_proof *pins, int report) {
     struct ns_plan p;
     CHECK(parse_plan(v, n, bridge, &p));
@@ -1040,6 +1078,12 @@ int vis_namespace_run(int n, char **v, int bridge, int pty, struct vis_proof *pi
         CHECK(write(ready[1], "R", 1) == 1 && !close(ready[1]));
         CHECK(read(enter[0], &gate, 1) == 1 && gate == 'E' && !close(enter[0]));
     }
-    execvp(p.command[0], p.command);
+    if (p.no_tasks) {
+        CHECK(!bridge && !pty && report < 0 && !deny_new_tasks());
+        char *const env[] = {NULL};
+        execve(p.command[0], p.command, env);
+    } else {
+        execvp(p.command[0], p.command);
+    }
     _exit(errno == ENOENT ? 127 : 126);
 }
