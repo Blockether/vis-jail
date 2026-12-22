@@ -91,15 +91,22 @@ child(int orphan, int online, int shell)
   close(fds[1]);
   CHECK(syscall(SYS_ptrace, 0, 0, 0, 0) < 0 && errno == EPERM);
   if (online || shell) return;
+  int ready[2];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, ready) == 0);
   pid_t consumer = fork();
   CHECK(consumer >= 0);
   if (!consumer)
     {
       CHECK(setsid() < 0 && errno == EPERM);
       CHECK(setpgid(0, 0) < 0 && errno == EPERM);
+      CHECK(close(ready[0]) == 0);
       CHECK(write(STDOUT_FILENO, "R", 1) == 1);
+      CHECK(write(ready[1], "Y", 1) == 1);
       for (;;) pause();
     }
+  char ack;
+  CHECK(close(ready[1]) == 0 && read(ready[0], &ack, 1) == 1 && ack == 'Y');
+  CHECK(close(ready[0]) == 0);
   if (!orphan) for (;;) pause();
 }
 
@@ -246,6 +253,24 @@ main(int argc, char **argv)
                  "rx:%s\nrx:%s\nrw:%s\n", lib, self, artifact, argv[1]) < (int) sizeof profile);
   visjail_fd inherited = {open("/dev/null", O_RDONLY | O_CLOEXEC), 42};
   CHECK(inherited.source_fd >= 3);
+  CHECK(visjail_spawn(blob, (int) strlen(blob) + 1, "", 1, argv[1], "landlock:off\ninvalid\n",
+                      VISJAIL_CONFINED, 0, 0, 0, 0, r, error, sizeof error) < 0);
+  CHECK(strstr(error, "Cannot enter Linux Landlock and seccomp jail") && r[0] == -1);
+  char link[PATH_MAX], linked[PATH_MAX + 32];
+  CHECK(snprintf(link, sizeof link, "%s/alias", argv[1]) < (int)sizeof link);
+  CHECK(!symlink(argv[1], link));
+  char leaf[PATH_MAX + 16];
+  CHECK(snprintf(leaf, sizeof leaf, "%s/leaf", argv[1]) < (int)sizeof leaf);
+  CHECK(!mkdir(leaf, 0700));
+  for (int ancestor = 0; ancestor <= 1; ++ancestor) {
+    CHECK(snprintf(linked, sizeof linked, "landlock:off\nr:%s%s\n", link,
+                   ancestor ? "/leaf" : "") < (int)sizeof linked);
+    CHECK(visjail_spawn(blob, (int)strlen(blob) + 1, "", 1, argv[1], linked,
+                        VISJAIL_CONFINED, 0, 0, 0, 0, r, error, sizeof error) < 0);
+    CHECK(strstr(error, strerror(ELOOP)) && r[0] == -1);
+  }
+  CHECK(!rmdir(leaf));
+  CHECK(!unlink(link));
   if (visjail_spawn_v2(blob, (int) strlen(blob) + 1, "", 1, argv[1], profile,
                        VISJAIL_CONFINED, 0, 0, 0, 0, NULL, 0, &inherited, 1,
                        r, error, sizeof error) < 0)
@@ -273,14 +298,16 @@ main(int argc, char **argv)
   CHECK(unlink(allowed) == 0);
   size_t used = strlen(blob) + 1;
   CHECK(used + sizeof "orphan" <= sizeof blob);
+  alarm(12);
   memcpy(blob + used, "orphan", sizeof "orphan");
   CHECK(visjail_spawn(blob, (int) (used + sizeof "orphan"), "", 1, argv[1], profile,
                       VISJAIL_CONFINED, 0, 0, 0, 0, r, error, sizeof error) == 0);
   CHECK(visjail_close(r[1]) == 0);
   CHECK(visjail_wait(r[0], 0, &status) == 1 && status == 0);
   CHECK(visjail_poll(r[2], 5000) == 1);
-  CHECK(visjail_read(r[2], &byte, 1) >= 0);
+  CHECK(visjail_read(r[2], &byte, 1) == 1 && byte == 'R');
   CHECK(visjail_read(r[2], &byte, 1) == 0);
+  alarm(0);
   CHECK(visjail_close(r[2]) == 0 && visjail_close(r[3]) == 0);
   CHECK(unlink(allowed) == 0);
   CHECK(snprintf(profile, sizeof profile, "landlock:open\nrx:/usr/lib\nrx:%s\n"

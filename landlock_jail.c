@@ -192,23 +192,17 @@ restrict_syscalls(int network, int scope_signals, int shell, int program)
     /* These numbers are common to the supported native ABIs. */
     STRICT(452), /* fchmodat2 */
     DENY(463), DENY(466), /* setxattrat, removexattrat */
-#ifdef SYS_open_tree
+#if !defined(SYS_open_tree) || !defined(SYS_mount_setattr) || !defined(SYS_io_uring_setup) || \
+    !defined(SYS_pidfd_getfd) || !defined(SYS_clone3) || !defined(SYS_pidfd_send_signal)
+#error Linux syscall headers are too old for the required jail policy
+#endif
     DENY(SYS_open_tree), DENY(SYS_move_mount), DENY(SYS_fsopen),
     DENY(SYS_fsconfig), DENY(SYS_fsmount), DENY(SYS_fspick),
-#endif
-#ifdef SYS_mount_setattr
     DENY(SYS_mount_setattr),
-#endif
-#ifdef SYS_io_uring_setup
     DENY(SYS_io_uring_setup), DENY(SYS_io_uring_enter), DENY(SYS_io_uring_register),
-#endif
-#ifdef SYS_pidfd_getfd
     DENY(SYS_pidfd_getfd),
-#endif
-#ifdef SYS_clone3
     /* libc falls back to clone on ENOSYS; clone3 hides flags behind a pointer. */
     EQ(SYS_clone3, 0, 1), REJECT(ENOSYS),
-#endif
     EQ(SYS_clone, 0, 4), LOAD(args[0]),
     HAS(CLONE_NEWCGROUP | CLONE_NEWIPC | CLONE_NEWNET | CLONE_NEWNS |
         CLONE_NEWPID | CLONE_NEWUSER | CLONE_NEWUTS | CLONE_PTRACE, 0, 1),
@@ -234,10 +228,8 @@ restrict_syscalls(int network, int scope_signals, int shell, int program)
     DENY(scope_signals ? (unsigned) -1 : SYS_tgkill),
     DENY(scope_signals ? (unsigned) -1 : SYS_rt_sigqueueinfo),
     DENY(scope_signals ? (unsigned) -1 : SYS_rt_tgsigqueueinfo),
-#ifdef SYS_pidfd_send_signal
     /* No pidfd from the host is part of the child ABI. */
     DENY(SYS_pidfd_send_signal),
-#endif
     EQ(SYS_socket, 0, 6), LOAD(args[0]),
     EQ(program ? AF_UNIX : (unsigned) -1, 3, 0),
     EQ(network ? AF_INET : (unsigned) -1, 2, 0),

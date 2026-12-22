@@ -1,3 +1,7 @@
+/* Relay EOF drains its direction while the principal lives. Principal exit
+   cancels all remaining streams, including buffered data. ABI2 requires an
+   exclusive reaper and serialized wait/signal calls. FD cleanup assumes a
+   private table and trusted procfs before guest entry. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -6,6 +10,8 @@
 #if defined(__linux__)
 
 #include <arpa/inet.h>
+#include <sys/mman.h>
+#include "close_interval.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -25,7 +31,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "bubblewrap_entry.h"
+#include "namespace_run.h"
 
 enum bridge_kind
 {
@@ -159,36 +165,53 @@ loopback_listener(int port)
   return fd;
 }
 
+static long long
+clock_ms(void)
+{
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts)) return -1;
+  return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 static int
 loopback_connect(int port, int attempts)
 {
-  struct sockaddr_in address;
-  struct timespec pause = {0, 20000000};
-  int attempt;
-  memset(&address, 0, sizeof(address));
-  address.sin_family = AF_INET;
-  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  address.sin_port = htons((unsigned short) port);
-  for (attempt = 0; attempt < attempts; attempt++)
-    {
-      int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-      if (fd < 0)
-        return -1;
-      if (connect(fd, (struct sockaddr *) &address, sizeof(address)) == 0)
-        return fd;
-      {
-        int saved = errno;
-        close(fd);
-        if (saved != ECONNREFUSED && saved != EINTR)
-          {
-            errno = saved;
-            return -1;
-          }
-        errno = saved;
+  struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons((unsigned short)port),
+                                .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  long long start = clock_ms();
+  if (start < 0) return -1;
+  long long end = start + 20LL * attempts;
+  for (;;) {
+    long long now = clock_ms();
+    if (now < 0 || now >= end) return -1;
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+    if (!connect(fd, (struct sockaddr *)&address, sizeof address)) return fd;
+    int error = errno;
+    if (error == EINPROGRESS) {
+      struct pollfd p = {fd, POLLOUT, 0};
+      for (;;) {
+        now = clock_ms();
+        if (now < 0 || now >= end) { close(fd); return -1; }
+        int rc = poll(&p, 1, (int)(end - now));
+        if (rc < 0 && errno == EINTR) continue;
+        socklen_t len = sizeof error;
+        if (rc <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len)) {
+          close(fd);
+          return -1;
+        }
+        if (!error) return fd;
+        break;
       }
-      nanosleep(&pause, NULL);
     }
-  return -1;
+    close(fd);
+    if (error != ECONNREFUSED && error != EINTR) return -1;
+#ifdef VIS_TEST_REFUSAL
+    if (error == ECONNREFUSED) VIS_TEST_REFUSAL();
+#endif
+    struct timespec delay = {0, 20000000};
+    nanosleep(&delay, NULL);
+  }
 }
 
 static int
@@ -230,70 +253,48 @@ receive_descriptor(int control, int *kind)
   message.msg_iovlen = 1;
   message.msg_control = ancillary;
   message.msg_controllen = sizeof(ancillary);
-  if (recvmsg(control, &message, MSG_CMSG_CLOEXEC) <= 0)
-    return -1;
+  ssize_t received = recvmsg(control, &message, MSG_CMSG_CLOEXEC);
+  if (received == 0) { errno = EPIPE; return -1; }
+  if (received < 0) return -1;
+  int invalid = received != sizeof *kind || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC));
   for (header = CMSG_FIRSTHDR(&message); header != NULL; header = CMSG_NXTHDR(&message, header))
     if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS &&
         header->cmsg_len >= CMSG_LEN(sizeof(int)))
       {
-        memcpy(&descriptor, CMSG_DATA(header), sizeof(descriptor));
-        break;
+        size_t bytes = header->cmsg_len - CMSG_LEN(0);
+        if (bytes != sizeof(int)) invalid = 1;
+        for (size_t i = 0; i + sizeof(int) <= bytes; i += sizeof(int)) {
+          int fd;
+          memcpy(&fd, (char *)CMSG_DATA(header) + i, sizeof fd);
+          if (descriptor < 0) descriptor = fd;
+          else { close(fd); invalid = 1; }
+        }
       }
-  if (descriptor < 0)
-    errno = EBADMSG;
+  if (invalid || descriptor < 0) {
+    if (descriptor >= 0) close(descriptor);
+    /* A truncated rights transfer rejects this record, never the guest. */
+    errno = (message.msg_flags & MSG_CTRUNC) ? ENOBUFS : EBADMSG;
+    return -1;
+  }
   return descriptor;
 }
 
 static int
-close_range_part(unsigned int first, unsigned int last)
-{
-  if (first > last)
-    return 0;
-#if defined(__NR_close_range)
-  return (int) syscall(__NR_close_range, first, last, 0U);
-#else
-  (void) first;
-  (void) last;
-  errno = ENOSYS;
-  return -1;
-#endif
-}
-
-static void
 close_except(int first, int second)
 {
-  int keep[2];
-  int count = 0;
-  unsigned int next = 3;
-  int ranges_ok = 1;
-  long maximum;
-  int fd;
-  if (first >= 3)
-    keep[count++] = first;
-  if (second >= 3 && second != first)
-    keep[count++] = second;
-  if (count == 2 && keep[0] > keep[1])
-    {
-      int swap = keep[0];
-      keep[0] = keep[1];
-      keep[1] = swap;
-    }
-  for (int i = 0; i < count; i++)
-    {
-      if (close_range_part(next, (unsigned int) keep[i] - 1U) != 0)
-        ranges_ok = 0;
-      next = (unsigned int) keep[i] + 1U;
-    }
-  if (close_range_part(next, UINT_MAX) != 0)
-    ranges_ok = 0;
-  if (ranges_ok)
-    return;
-  maximum = sysconf(_SC_OPEN_MAX);
-  if (maximum < 0 || maximum > 1048576)
-    maximum = 1048576;
-  for (fd = 3; fd < maximum; fd++)
-    if (fd != first && fd != second)
-      close(fd);
+  if (first < 0) return -1;
+  if (second >= 0 && second < first) {
+    int swap = first;
+    first = second;
+    second = swap;
+  }
+  if (first && close_interval(0, (unsigned)first - 1)) return -1;
+  unsigned next = (unsigned)first + 1;
+  if (second > first) {
+    if (close_interval(next, (unsigned)second - 1)) return -1;
+    next = (unsigned)second + 1;
+  }
+  return close_interval(next, UINT_MAX);
 }
 
 static int
@@ -319,6 +320,7 @@ move_direction(struct direction *direction, short source_events, short destinati
       else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)
         return -1;
     }
+  if (direction->length && (destination_events & POLLHUP)) return -1;
   if (direction->length > 0 && (destination_events & POLLOUT))
     {
       ssize_t count = send(direction->destination, direction->buffer + direction->offset,
@@ -339,6 +341,15 @@ move_direction(struct direction *direction, short source_events, short destinati
   return 0;
 }
 
+/* Finish the unaffected direction, including buffered bytes, after a failed send. */
+static void abandon(struct direction *d)
+{
+  d->length = 0;
+  d->eof = d->shutdown_sent = 1;
+  shutdown(d->source, SHUT_RD);
+  shutdown(d->destination, SHUT_WR);
+}
+
 static int
 relay(int first, int second)
 {
@@ -357,66 +368,156 @@ relay(int first, int second)
       descriptors[1].events = (short) ((!reverse.eof && reverse.length == 0 ? POLLIN : 0) |
                                        (forward.length > 0 ? POLLOUT : 0));
       descriptors[1].revents = 0;
+      for (int i = 0; i < 2; ++i)
+        if (!descriptors[i].events) descriptors[i].fd = -1;
       if (poll(descriptors, 2, -1) < 0)
         {
           if (errno == EINTR)
             continue;
           return 1;
         }
-      if ((descriptors[0].revents | descriptors[1].revents) & (POLLERR | POLLNVAL))
-        return 1;
-      if (move_direction(&forward, descriptors[0].revents, descriptors[1].revents) != 0 ||
-          move_direction(&reverse, descriptors[1].revents, descriptors[0].revents) != 0)
-        return 1;
+      if ((descriptors[0].revents | descriptors[1].revents) & POLLNVAL) return 1;
+      for (int i = 0; i < 2; ++i)
+        if (descriptors[i].revents & POLLERR) descriptors[i].revents |= POLLHUP;
+      if (move_direction(&forward, descriptors[0].revents, descriptors[1].revents))
+        abandon(&forward);
+      if (move_direction(&reverse, descriptors[1].revents, descriptors[0].revents))
+        abandon(&reverse);
     }
   return 0;
 }
 
-static void
-relay_child(int first, int second)
-{
-  pid_t parent = getppid();
-  if (prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || getppid() != parent)
-    _exit(125);
-  close_except(first, second);
-  _exit(relay(first, second));
-}
+/* Only the two namespace supervisors hold the control channel. A relay owns
+   one stream and opens its peer itself, never blocking the supervisor. */
+struct worker {
+  pid_t pid;
+  struct worker *next;
+};
 
 static int
-spawn_relay(int first, int second)
+start_worker(struct worker **head, int stream, int port, int attempts)
 {
+  unsigned active = 0;
+  for (struct worker *p = *head; p; p = p->next)
+    if (++active >= 256) return -1;
+  struct worker *w = mmap(NULL, sizeof *w, PROT_READ | PROT_WRITE,
+                          MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+  if (w == MAP_FAILED) return -1;
+  pid_t owner = getpid();
   pid_t pid = fork();
-  if (pid < 0)
-    return -1;
-  if (pid == 0)
-    relay_child(first, second);
-  close(first);
-  close(second);
+  if (pid < 0) { munmap(w, sizeof *w); return -1; }
+  if (!pid)
+    {
+      if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != owner || close_except(stream, -1))
+        _exit(125);
+      int target = loopback_connect(port, attempts);
+      _exit(target < 0 ? 1 : relay(stream, target));
+    }
+  w->pid = pid;
+  w->next = *head;
+  *head = w;
   return 0;
 }
 
-static void
-reap_relays(pid_t principal, int *principal_status, int *principal_done)
+/* SIGCHLD is default. No other thread waits; an unreaped child reserves its PID. */
+static int
+collect_workers(struct worker **head, int stop)
 {
-  int status;
-  pid_t pid;
-  while ((pid = waitpid(-1, &status, WNOHANG)) > 0)
-    if (pid == principal)
-      {
-        *principal_status = status;
-        *principal_done = 1;
-      }
+  int result = 0;
+  while (*head)
+    {
+      struct worker *w = *head;
+      if (stop && kill(w->pid, SIGKILL) && errno != ESRCH) result = -1;
+      pid_t p;
+      do p = waitpid(w->pid, NULL, stop ? 0 : WNOHANG); while (p < 0 && errno == EINTR);
+      if (!p) { head = &w->next; continue; }
+      if (p != w->pid) result = -1;
+      *head = w->next;
+      munmap(w, sizeof *w);
+    }
+  return result;
 }
 
 static int
-run_inside(char **argv, int argc, int control, int proxy_port, int inbound_port)
+supervise(pid_t principal, int control, int listener, int kind, int port, int attempts)
+{
+  int status, result = 125;
+  struct worker *workers = NULL;
+  int watch = -1;
+  vis_supervising();
+  /* The child still needs to map IDs. Harden only this supervisor. */
+  if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) || close_except(control, listener)) goto stop;
+  watch = syscall(SYS_pidfd_open, principal, 0);
+  if (watch < 0) goto stop;
+  for (;;)
+    {
+      struct pollfd fds[] = {{watch, POLLIN, 0}, {control, POLLIN, 0}, {listener, POLLIN, 0}};
+      if (collect_workers(&workers, 0)) goto stop;
+      int rc = poll(fds, 3, 100);
+      if (rc < 0 && errno == EINTR) continue;
+      if (rc < 0 || (fds[0].revents & (POLLERR | POLLNVAL))) goto stop;
+      if (fds[0].revents & POLLIN) break;
+      if (fds[1].revents & (POLLERR | POLLNVAL)) goto stop;
+      if (fds[2].revents & (POLLERR | POLLNVAL)) goto stop;
+      if (fds[1].revents & POLLHUP)
+        {
+          /* Only the inner supervisor owns its endpoint until exit. */
+          if (kind == BRIDGE_OUTBOUND) break;
+          goto stop;
+        }
+      if (fds[2].revents & POLLHUP) goto stop;
+      if (fds[1].revents & POLLIN)
+        {
+          int received = 0;
+          int stream = receive_descriptor(control, &received);
+          if (stream < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+          if (stream < 0 && errno == ENOBUFS) continue;
+          if (stream < 0 && errno == EPIPE && kind == BRIDGE_OUTBOUND) break;
+          if (stream < 0) goto stop;
+          if (received != kind || port <= 0) { close(stream); goto stop; }
+          /* Resource pressure rejects this stream, not the principal. */
+          start_worker(&workers, stream, port, attempts);
+          close(stream);
+        }
+      if (fds[2].revents & POLLIN)
+        {
+          int stream = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+          if (stream < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+          if (stream < 0) {
+            if (errno == EBADF || errno == ENOTSOCK || errno == EINVAL) goto stop;
+            /* Back off on transient network or descriptor pressure. */
+            (void)poll(fds, 1, 25);
+            continue;
+          }
+          int sent = send_descriptor(control, kind == BRIDGE_INBOUND ? BRIDGE_OUTBOUND : BRIDGE_INBOUND, stream);
+          int err = errno;
+          close(stream);
+          if (sent && (err == EAGAIN || err == ENOBUFS || err == EINTR || err == ETOOMANYREFS)) continue;
+          if (sent && kind == BRIDGE_OUTBOUND && (err == EPIPE || err == ECONNRESET)) break;
+          if (sent) goto stop;
+        }
+    }
+  result = 0;
+stop:
+  if (watch >= 0) close(watch);
+  if (listener >= 0) close(listener);
+  if (result) kill(principal, SIGKILL);
+  if (collect_workers(&workers, 1)) result = 125;
+  pid_t waited;
+  do waited = waitpid(principal, &status, 0); while (waited < 0 && errno == EINTR);
+  close(control);
+  if (waited != principal || result) return 125;
+  return decode_status(status);
+}
+
+static int
+run_inside(char **argv, int argc, int control, int proxy_port, int inbound_port, int pty)
 {
   int outbound = -1;
   pid_t payload;
-  int payload_status = 0;
-  int payload_done = 0;
   if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() == 1)
     return 125;
+  struct vis_proof *pins = vis_capture(argc, argv, 1);
   if (enter_network_namespace() != 0)
     {
       bridge_error("namespace");
@@ -427,6 +528,7 @@ run_inside(char **argv, int argc, int control, int proxy_port, int inbound_port)
       bridge_error("outbound listener");
       return 125;
     }
+  pid_t relay_owner = getpid();
   payload = fork();
   if (payload < 0)
     {
@@ -435,146 +537,25 @@ run_inside(char **argv, int argc, int control, int proxy_port, int inbound_port)
     }
   if (payload == 0)
     {
+      if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != relay_owner)
+        _exit(125);
       close(control);
       if (outbound >= 0) close(outbound);
-      _exit(vis_bwrap_main(argc, argv));
+      _exit(vis_namespace_run(argc, argv, 1, pty, pins, -1));
     }
-  /* The relay must not hold copies of the payload's descriptors. */
-  close_except(control, outbound);
-  while (!payload_done)
-    {
-      struct pollfd descriptors[2];
-      int count = 1;
-      descriptors[0].fd = control;
-      descriptors[0].events = POLLIN;
-      descriptors[0].revents = 0;
-      if (outbound >= 0)
-        {
-          descriptors[1].fd = outbound;
-          descriptors[1].events = POLLIN;
-          descriptors[1].revents = 0;
-          count = 2;
-        }
-      if (poll(descriptors, (nfds_t) count, 100) < 0 && errno != EINTR)
-        break;
-      if (descriptors[0].revents & POLLIN)
-        {
-          int kind = 0;
-          int host = receive_descriptor(control, &kind);
-          if (host >= 0)
-            {
-              if (kind == BRIDGE_INBOUND && inbound_port > 0)
-                {
-                  int target = loopback_connect(inbound_port, 1500);
-                  if (target >= 0)
-                    {
-                      if (spawn_relay(host, target) != 0)
-                        { close(host); close(target); }
-                    }
-                  else
-                    close(host);
-                }
-              else
-                close(host);
-            }
-        }
-      if (outbound >= 0 && descriptors[1].revents & POLLIN)
-        {
-          int accepted = accept4(outbound, NULL, NULL, SOCK_CLOEXEC);
-          if (accepted >= 0)
-            {
-              if (send_descriptor(control, BRIDGE_OUTBOUND, accepted) != 0)
-                bridge_error("outbound handoff");
-              close(accepted);
-            }
-        }
-      reap_relays(payload, &payload_status, &payload_done);
-    }
-  if (outbound >= 0)
-    close(outbound);
-  close(control);
-  if (!payload_done)
-    {
-      kill(payload, SIGKILL);
-      while (waitpid(payload, &payload_status, 0) < 0 && errno == EINTR) {}
-    }
-  return decode_status(payload_status);
-}
-
-static int
-run_outside(int control, int inbound_listener, int proxy_port, pid_t inside)
-{
-  int inside_status = 0;
-  int inside_done = 0;
-  while (!inside_done)
-    {
-      struct pollfd descriptors[2];
-      int count = 1;
-      descriptors[0].fd = control;
-      descriptors[0].events = POLLIN;
-      descriptors[0].revents = 0;
-      if (inbound_listener >= 0)
-        {
-          descriptors[1].fd = inbound_listener;
-          descriptors[1].events = POLLIN;
-          descriptors[1].revents = 0;
-          count = 2;
-        }
-      if (poll(descriptors, (nfds_t) count, 100) < 0 && errno != EINTR)
-        break;
-      if (descriptors[0].revents & POLLIN)
-        {
-          int kind = 0;
-          int accepted = receive_descriptor(control, &kind);
-          if (accepted >= 0)
-            {
-              if (kind == BRIDGE_OUTBOUND && proxy_port > 0)
-                {
-                  int target = loopback_connect(proxy_port, 100);
-                  if (target >= 0)
-                    {
-                      if (spawn_relay(accepted, target) != 0)
-                        { close(accepted); close(target); }
-                    }
-                  else
-                    close(accepted);
-                }
-              else
-                close(accepted);
-            }
-        }
-      if (inbound_listener >= 0 && descriptors[1].revents & POLLIN)
-        {
-          int accepted = accept4(inbound_listener, NULL, NULL, SOCK_CLOEXEC);
-          if (accepted >= 0)
-            {
-              if (send_descriptor(control, BRIDGE_INBOUND, accepted) != 0)
-                bridge_error("inbound handoff");
-              close(accepted);
-            }
-        }
-      reap_relays(inside, &inside_status, &inside_done);
-    }
-  if (inbound_listener >= 0)
-    close(inbound_listener);
-  close(control);
-  if (!inside_done)
-    {
-      kill(inside, SIGKILL);
-      while (waitpid(inside, &inside_status, 0) < 0 && errno == EINTR) {}
-    }
-  return decode_status(inside_status);
+  return supervise(payload, control, outbound, BRIDGE_INBOUND, inbound_port, 1500);
 }
 
 int
-visjail_linux_bridge_run(char **argv, int argc, int proxy_port, int inbound_port)
+visjail_linux_bridge_run(char **argv, int argc, int proxy_port, int inbound_port, int pty)
 {
   int control[2] = {-1, -1};
   int inbound_listener = -1;
   pid_t inside;
   if (proxy_port <= 0 && inbound_port <= 0)
-    return vis_bwrap_main(argc, argv);
-  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, control) != 0)
+    return vis_namespace_run(argc, argv, 0, pty, vis_capture(argc, argv, 0), -1);
+  if (signal(SIGCHLD, SIG_DFL) == SIG_ERR) return 125;
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, control) != 0)
     {
       bridge_error("control socket");
       return 125;
@@ -586,6 +567,7 @@ visjail_linux_bridge_run(char **argv, int argc, int proxy_port, int inbound_port
       close(control[1]);
       return 125;
     }
+  pid_t outer_owner = getpid();
   inside = fork();
   if (inside < 0)
     {
@@ -597,14 +579,15 @@ visjail_linux_bridge_run(char **argv, int argc, int proxy_port, int inbound_port
     }
   if (inside == 0)
     {
+      if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != outer_owner)
+        _exit(125);
       close(control[0]);
       if (inbound_listener >= 0) close(inbound_listener);
       /* visjail_spawn already closed everything except mapped descriptors. */
-      _exit(run_inside(argv, argc, control[1], proxy_port, inbound_port));
+      _exit(run_inside(argv, argc, control[1], proxy_port, inbound_port, pty));
     }
   close(control[1]);
-  close_except(control[0], inbound_listener);
-  return run_outside(control[0], inbound_listener, proxy_port, inside);
+  return supervise(inside, control[0], inbound_listener, BRIDGE_OUTBOUND, proxy_port, 100);
 }
 
 #endif

@@ -9,18 +9,18 @@ its policy and checks the provider profile before each launch.
 | Platform | Requirements | Command |
 | --- | --- | --- |
 | macOS arm64 or x64 | Xcode command line tools and Bash | `make test` |
-| Linux arm64 or x64 | C toolchain, Linux headers, Bash, Make, Meson, Ninja, pkg-config, curl, binutils, Python 3, GNU Coreutils, GNU tar, grep, gzip, and XZ Utils | `make test` |
+| Linux arm64 or x64 | C toolchain, Linux headers, Bash, Make, binutils, GNU Coreutils, GNU tar, grep and gzip | `make test` |
 | Windows x64 or arm64 | MSVC developer prompt of the host architecture, Windows SDK, PowerShell 7.3 or later | `pwsh -NoProfile -File test.ps1` |
 
 To build without tests, run `make` on Unix or `pwsh -NoProfile -File build.ps1`
 on Windows. The [Unix build][makefile] and the
 [Windows build][windows-build] put files in `build/`.
 
-The [Linux build][unix-build] verifies the SHA-256 digests of the pinned
-bubblewrap and libcap archives. It builds both dependencies into
-`libvisjail.so`. The library does not use a system installation of bubblewrap
-or libcap. The [Linux tests][unix-tests] require user, PID, and network
-namespaces.
+The [Linux build][unix-build] uses the kernel mount API directly.
+Use Linux UAPI and libc headers that define the mount API, `mount_setattr`,
+`io_uring`, `clone3`, `pidfd_getfd` and `pidfd_send_signal` system calls.
+The [Linux tests][unix-tests] require Landlock ABI 3 or later and user, PID,
+mount and network namespaces.
 
 Keep [`visjail-ui.exe` beside `visjail.dll`][windows-source] on a fixed local
 drive. Use a fixed local drive for workspaces. The [Windows build][windows-build]
@@ -43,7 +43,7 @@ replace the native tests.
 
 ## Release archives
 
-[Release v0.1.0](https://github.com/Blockether/vis-jail/releases/tag/v0.1.0)
+[Release v0.4.0](https://github.com/Blockether/vis-jail/releases/tag/v0.4.0)
 contains these files:
 
 - `vis-jail-darwin-arm64.tar.gz`
@@ -61,17 +61,19 @@ archives.
 
 Each archive contains the public C header and the library. The Windows
 archive also contains `visjail-ui.exe` and the MSVC import library
-`visjail.lib`. The Linux archives also contain the pinned dependency source
-archives and their licenses. The source tree contains the
-[Unix][unix-build] and [Windows][windows-build] build rules and the
-[Linux dependency pins][dependency-pins]. After a Unix build, run
+`visjail.lib`. After a Unix build, run
 [`bash archive.sh`][archive-script] to make an archive in `dist/`.
 
 ## Select a profile
 
 Before you use the library, call [`visjail_abi_version()`][header]. Refuse to
 use the library if it reports an ABI version that the host does not support.
-This release reports ABI 2 and keeps the ABI 1 entry points. Call `visjail_capabilities()` to get a
+Linux reports ABI 3. Other platforms still report ABI 2.
+Linux hosts must use `visjail_kill` and `visjail_wait` or `visjail_wait_status`
+from the spawning library. Never use raw signals or waitpid on the guardian.
+A successful spawn confirms supervisor preparation, not guest readiness.
+For confined background jobs, follow the private status pipe contract in the
+header. This requires a dedicated namespace; Landlock is not a fallback. Call `visjail_capabilities()` to get a
 NUL-terminated UTF-8 JSON string. The library owns the string. Do not free or
 modify it.
 
@@ -83,7 +85,7 @@ meets every requirement of the host policy.
 | Platform | Profile | Policy fields |
 | --- | --- | --- |
 | `darwin` | `live-path` | `seatbelt_profile`, `owner_mark`, `unconfined` |
-| `linux` | `live-path` | `bubblewrap_argv`, `proxy_port`, `inbound_port`, `unconfined`. Also `landlock_profile` with Landlock ABI 3 or later, and `signal_scope` and `abstract_unix_scope` with ABI 6 or later. |
+| `linux` | `live-path` | `namespace_argv`, `exec_setup`, `managed_wait`, `background_status`, `proxy_port`, `inbound_port`, `unconfined`. Also `landlock_profile` with Landlock ABI 3 or later, and `signal_scope` and `abstract_unix_scope` with ABI 6 or later. |
 | `windows` | `copy-in` | `staged_app`, `private_work`, `private_tmp`, `host_grant`, `network_off`, `proxy_port` |
 
 Every platform also reports `launch_ops` and `pass_fds`. `visjail_spawn_v2` takes two
@@ -170,17 +172,31 @@ before the child executes the requested program. Check that the recorded owner
 is dead before you call `visjail_end_confined` with the service name. The
 function scans for matching processes, including detached processes, and
 sends `SIGKILL` to those it can stop. It does not wait for process exit. A
-nonnegative result is the process count. A negative errno means the scan did
+nonnegative result counts recorded stops, not confirmed exits. A negative errno means the scan did
 not complete or the input is invalid. The function still sends `SIGKILL` to
 processes it stopped before an error. Keep the owner record on error so a
 later sweep can retry. Keep the mark format stable across upgrades.
 
 ### Linux
 
-For a confined launch, pass the [complete bubblewrap argument list][header]:
-`argv[0]`, policy flags, `--`, and the command with its arguments. Pass `NULL`
-or an empty string for `profile`. Use `--unshare-pid` and `--die-with-parent`
-for confined process trees.
+Linux requires glibc 2.35 or later on supported builds, trusted procfs and
+executable sealed memfds for setup. The launcher must already have dumpability
+1. Serialize dump policy changes with spawn. Other caller policies are refused before setup; never change a host's
+security policy to enable a launch. Namespace setup also requires user, PID,
+mount and network namespaces and the kernel mount API.
+
+For a namespace launch, pass `visjail --die-with-parent --unshare-pid --proc /proc --dev /dev`,
+optional `--new-session`, then the ordered live mounts and masks. Follow them with
+optional `--unshare-net`, a `--remount-ro` for each mask directory in order,
+and `--remount-ro / --chdir DIR -- COMMAND ARGS...`. Pass an empty profile.
+The absolute `--chdir` path resolves in the final guest view. Both spawn calls
+ignore `cwd` in namespace mode. Landlock and unconfined Linux launches use `cwd` instead.
+Unknown options or missing isolation controls stop the launch.
+
+Use `--deny-write PATH` after grants and before masks. This clones only
+what the guest can see, recursively read-only. It never imports host files.
+A missing target must remain absent under a read-only parent. A later
+verified mask may hide the target. An optional read bind is a grant, not a deny.
 
 Set `proxy_port` or `inbound_port` to `0` to disable forwarding in that
 direction. Otherwise, use a port from `1` to `65535`. Nonzero ports require
@@ -236,7 +252,7 @@ write access to a subdirectory also lets them change what the child runs. The
 child needs read access to the program files; the default Program Files access
 control gives it. Use an absolute working directory at
 or below the context's `work` directory. The
-[v0.1.0 implementation][windows-source] also accepts absolute paths at or
+[v0.4.0 implementation][windows-source] also accepts absolute paths at or
 below `tmp` and `app`. The public header specifies `work`.
 
 To let the child use a host directory in place, call
@@ -269,16 +285,15 @@ longer needs the context, call `visjail_windows_destroy`. This function stops
 and waits for remaining context processes before it returns success. It leaves
 the workspace files in place so the host can read the outputs.
 
-[archive-script]: https://github.com/Blockether/vis-jail/blob/v0.1.0/archive.sh
-[bridge-source]: https://github.com/Blockether/vis-jail/blob/v0.1.0/network_bridge.c
-[capability-source]: https://github.com/Blockether/vis-jail/blob/v0.1.0/capabilities.c
-[dependency-pins]: https://github.com/Blockether/vis-jail/blob/v0.1.0/.bubblewrap-version
-[header]: https://github.com/Blockether/vis-jail/blob/v0.1.0/visjail.h
-[makefile]: https://github.com/Blockether/vis-jail/blob/v0.1.0/Makefile
-[unix-build]: https://github.com/Blockether/vis-jail/blob/v0.1.0/build.sh
-[unix-source]: https://github.com/Blockether/vis-jail/blob/v0.1.0/visjail.c
-[unix-tests]: https://github.com/Blockether/vis-jail/blob/v0.1.0/tests/unix.c
-[windows-build]: https://github.com/Blockether/vis-jail/blob/v0.1.0/build.ps1
-[windows-desktop]: https://github.com/Blockether/vis-jail/blob/v0.1.0/windows_ui.c
-[windows-source]: https://github.com/Blockether/vis-jail/blob/v0.1.0/visjail_windows.c
-[workflow]: https://github.com/Blockether/vis-jail/blob/v0.1.0/.github/workflows/build.yml
+[archive-script]: https://github.com/Blockether/vis-jail/blob/v0.4.0/archive.sh
+[bridge-source]: https://github.com/Blockether/vis-jail/blob/v0.4.0/network_bridge.c
+[capability-source]: https://github.com/Blockether/vis-jail/blob/v0.4.0/capabilities.c
+[header]: https://github.com/Blockether/vis-jail/blob/v0.4.0/visjail.h
+[makefile]: https://github.com/Blockether/vis-jail/blob/v0.4.0/Makefile
+[unix-build]: https://github.com/Blockether/vis-jail/blob/v0.4.0/build.sh
+[unix-source]: https://github.com/Blockether/vis-jail/blob/v0.4.0/visjail.c
+[unix-tests]: https://github.com/Blockether/vis-jail/blob/v0.4.0/tests/unix.c
+[windows-build]: https://github.com/Blockether/vis-jail/blob/v0.4.0/build.ps1
+[windows-desktop]: https://github.com/Blockether/vis-jail/blob/v0.4.0/windows_ui.c
+[windows-source]: https://github.com/Blockether/vis-jail/blob/v0.4.0/visjail_windows.c
+[workflow]: https://github.com/Blockether/vis-jail/blob/v0.4.0/.github/workflows/build.yml

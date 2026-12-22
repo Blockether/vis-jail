@@ -14,7 +14,4 @@ case "$(uname -m)" in
 esac
 mkdir -p dist
 args=("$lib")
-if [[ "$os" == linux ]]; then
-  args+=(licenses sources)
-fi
 tar -czf "dist/vis-jail-$os-$arch.tar.gz" LICENSE README.md visjail.h -C build "${args[@]}"

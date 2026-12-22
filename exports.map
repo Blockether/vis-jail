@@ -9,6 +9,7 @@
     visjail_close;
     visjail_poll;
     visjail_wait;
+    visjail_wait_status;
     visjail_kill;
     visjail_signal_scoped;
   local: *;
